@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    name: Workspace checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/check
+
+  rustsec:
+    name: RustSec audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit the committed lockfile
+        working-directory: ${{ runner.temp }}
+        run: |
+          asset=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$asset" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/$asset"
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$asset" | sha256sum --check
+          tar -xzf "$asset"
+          test -f "$GITHUB_WORKSPACE/Cargo.lock"
+          "./${asset%.tgz}/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock" --db "$RUNNER_TEMP/rustsec-advisory-db"
