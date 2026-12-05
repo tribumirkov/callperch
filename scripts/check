@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+# Include all features and leave the platform unfiltered to cover every target.
+cargo metadata --locked --format-version 1 --all-features | python3 -c '
+import json
+import sys
+
+metadata = json.load(sys.stdin)
+members = set(metadata["workspace_members"])
+core, = (
+    package for package in metadata["packages"]
+    if package["id"] in members and package["name"] == "capture-core"
+)
+core_node, = (
+    node for node in metadata["resolve"]["nodes"] if node["id"] == core["id"]
+)
+if core["dependencies"] or core_node["deps"]:
+    sys.exit("capture-core must have zero declared and resolved dependencies")
+'
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked --release
