@@ -12,10 +12,11 @@ use crate::meeting_link::MeetingProvider;
 
 mod transcript;
 pub use transcript::{
-    Finalize, Speaker, TranscriptRead, TranscriptSnapshot, TranscriptTurn, TurnWrite,
+    CaptureObservation, CoverageGap, CoverageGapReason, Finalize, Speaker, TranscriptRead,
+    TranscriptSnapshot, TranscriptTimes, TranscriptTurn, TurnWrite,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +80,8 @@ pub enum JournalError {
     Transition(TransitionError),
     TranscriptPayloadRequired,
     InvalidTranscriptTurn,
+    InvalidCoverageGap,
+    InvalidCaptureTime,
     TranscriptLimit,
     TimestampOverflow,
 }
@@ -116,6 +119,9 @@ impl Journal {
         }
         if version < 4 {
             tx.execute_batch(include_str!("journal/v4.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("journal/v5.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;

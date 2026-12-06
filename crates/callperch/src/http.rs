@@ -1,4 +1,4 @@
-//! Private scheduling API. The service owner supplies a recovered journal and
+//! Private capture API. The service owner supplies a recovered journal and
 //! controls readiness independently of slot occupancy.
 
 use std::{
@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod metadata;
+mod transcript;
 
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MIN_BEARER_BYTES: usize = 32;
@@ -110,7 +111,15 @@ pub fn router(
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    let downloads = Router::new()
+        .route(
+            "/v1/captures/{capture_id}/transcript",
+            get(transcript::download),
+        )
+        .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
+        .route_layer(middleware::from_fn(transcript::no_store));
     Ok(captures
+        .merge(downloads)
         .route("/healthz", get(|| async { probe(StatusCode::OK, "ok") }))
         .route("/readyz", get(ready))
         .with_state(api))

@@ -90,14 +90,14 @@ pub(super) fn revoked(id: CaptureId) -> Response {
     .into_response()
 }
 
-fn timestamp(value: UtcMillis) -> Result<String, ApiError> {
+pub(super) fn timestamp(value: UtcMillis) -> Result<String, ApiError> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(value.0) * 1_000_000)
         .ok()
         .and_then(|time| time.format(&Rfc3339).ok())
         .ok_or(UNAVAILABLE)
 }
 
-fn reason_code(reason: Reason) -> &'static str {
+pub(super) fn reason_code(reason: Reason) -> &'static str {
     match reason {
         Reason::Join(JoinFailure::BrowserLaunchFailed) => "browser_launch_failed",
         Reason::Join(JoinFailure::BrowserLaunchTimeout) => "browser_launch_timeout",
