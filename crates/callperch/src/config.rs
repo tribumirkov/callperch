@@ -5,9 +5,11 @@ use std::{
     ffi::{OsStr, OsString},
     fmt,
     net::{Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
     str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 
 use axum::Router;
@@ -17,6 +19,7 @@ use crate::{
     http::{Bearer, Readiness, RouterError, SchedulingPolicy, router_with_bearer},
     journal::{Journal, JournalError},
     meeting_link::{MeetingLinkCodec, hex_digit},
+    runner::Limits,
 };
 
 const API_TOKEN: &str = "CALLPERCH_API_TOKEN";
@@ -32,6 +35,11 @@ const MAX_MEETING_MS: &str = "CALLPERCH_MAX_MEETING_MS";
 const FINALIZATION_MS: &str = "CALLPERCH_FINALIZATION_MS";
 const TEARDOWN_MS: &str = "CALLPERCH_TEARDOWN_MS";
 
+const STARTUP_CLEANUP_MS: &str = "CALLPERCH_STARTUP_CLEANUP_MS";
+const LAUNCH_MS: &str = "CALLPERCH_LAUNCH_MS";
+const AUDIO_READINESS_MS: &str = "CALLPERCH_AUDIO_READINESS_MS";
+const SHUTDOWN_MS: &str = "CALLPERCH_SHUTDOWN_MS";
+
 const DEFAULT_PENDING_CAPACITY: NonZeroU32 = NonZeroU32::new(32).unwrap();
 const DEFAULT_CAPACITY_RETRY_AFTER: NonZeroU32 = NonZeroU32::new(15).unwrap();
 
@@ -40,7 +48,9 @@ pub struct Config {
     db_path: PathBuf,
     scheduling: SchedulingPolicy,
     bearer: Bearer,
-    codec: MeetingLinkCodec,
+    codec: Arc<MeetingLinkCodec>,
+    limits: Limits,
+    shutdown: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -96,7 +106,13 @@ impl Config {
             MeetingLinkCodec::new(&key).map_err(|_| ConfigError::SecretSetupFailed(JOURNAL_KEY))?;
 
         let db_path = required(DB_PATH)?;
-        if db_path.is_empty() || db_path == ":memory:" || db_path.as_encoded_bytes().contains(&0) {
+        // Keep both service connections on the same durable file. SQLite URIs
+        // can opt into a private in-memory database for each connection.
+        if db_path.is_empty()
+            || db_path == ":memory:"
+            || db_path.as_encoded_bytes().starts_with(b"file:")
+            || db_path.as_encoded_bytes().contains(&0)
+        {
             return Err(ConfigError::Invalid(DB_PATH));
         }
 
@@ -131,7 +147,13 @@ impl Config {
             db_path: db_path.into(),
             scheduling,
             bearer,
-            codec,
+            codec: Arc::new(codec),
+            limits: Limits {
+                startup_cleanup_ms: runtime_limit(&get, STARTUP_CLEANUP_MS, 30_000)?,
+                launch_ms: runtime_limit(&get, LAUNCH_MS, 30_000)?,
+                audio_readiness_ms: runtime_limit(&get, AUDIO_READINESS_MS, 15_000)?,
+            },
+            shutdown: Duration::from_millis(runtime_limit(&get, SHUTDOWN_MS, 10_000)?.get()),
         })
     }
 
@@ -146,6 +168,10 @@ impl Config {
     /// Open and migrate the journal before the runtime performs recovery.
     pub fn open_journal(&self) -> Result<Journal, JournalError> {
         Journal::open(&self.db_path)
+    }
+
+    pub(crate) fn runtime_settings(&self) -> (Arc<MeetingLinkCodec>, Limits, Duration) {
+        (self.codec.clone(), self.limits, self.shutdown)
     }
 
     /// Build the private API using the journal and caller-controlled readiness.
@@ -164,6 +190,18 @@ impl Config {
             readiness,
         )
     }
+}
+
+fn runtime_limit(
+    get: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+    default: u64,
+) -> Result<NonZeroU64, ConfigError> {
+    let value = setting(get, name, NonZeroU64::new(default).unwrap())?;
+    if value.get() > 120_000 {
+        return Err(ConfigError::Invalid(name));
+    }
+    Ok(value)
 }
 
 fn setting<T: FromStr>(
@@ -217,7 +255,11 @@ mod tests {
                 | FUTURE_HORIZON_MS
                 | MAX_MEETING_MS
                 | FINALIZATION_MS
-                | TEARDOWN_MS => None,
+                | TEARDOWN_MS
+                | STARTUP_CLEANUP_MS
+                | LAUNCH_MS
+                | AUDIO_READINESS_MS
+                | SHUTDOWN_MS => None,
                 _ => panic!("unexpected setting lookup: {name}"),
             }
         })
@@ -294,9 +336,12 @@ mod tests {
             (JOURNAL_KEY, &invalid_key),
             (DB_PATH, ""),
             (DB_PATH, ":memory:"),
+            (DB_PATH, "file:journal?mode=memory"),
             (DB_PATH, "journal\0.sqlite"),
             (BIND, "localhost:8080"),
             (PENDING_CAPACITY, "0"),
+            (LAUNCH_MS, "0"),
+            (SHUTDOWN_MS, "120001"),
             (PENDING_CAPACITY, "4294967296"),
             (CAPACITY_RETRY_AFTER_SECONDS, "0"),
             (FINALIZATION_MS, "9223372036854775808"),
