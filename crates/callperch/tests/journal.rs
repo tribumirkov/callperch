@@ -1042,3 +1042,75 @@ fn v2_checkpoint_migrates_without_fabricating_a_snapshot() {
         TranscriptRead::Unavailable
     );
 }
+
+#[test]
+fn protected_link_survives_reopen_and_fences_changed_retries() {
+    use callperch::meeting_link::{MeetingLink, MeetingLinkCodec};
+
+    let db = FileDb::new();
+    let capture = id(1);
+    let deployment_key = [42; 32];
+    let codec = MeetingLinkCodec::new(&deployment_key).unwrap();
+    let link: MeetingLink = "https://teams.microsoft.com/meet/123456789?pwd=synthetic"
+        .parse()
+        .unwrap();
+    let sealed = codec.seal(capture, &link).unwrap();
+    let mut journal = db.open();
+    assert!(matches!(
+        journal
+            .book(
+                Booking {
+                    meeting_digest: codec.digest(capture, &link),
+                    sealed_link: sealed.as_bytes(),
+                    ..booking(1, 10)
+                },
+                || UtcMillis(0),
+                POLICY,
+                1,
+            )
+            .unwrap(),
+        BookOutcome::Accepted(_)
+    ));
+    drop(journal);
+
+    let codec = MeetingLinkCodec::new(&deployment_key).unwrap();
+    let mut journal = db.open();
+    for (input, same_identity) in [
+        (
+            "HTTPS://TEAMS.MICROSOFT.COM:443/meet/123456789?pwd=synthetic",
+            true,
+        ),
+        (
+            "https://teams.microsoft.com/meet/123456789?pwd=changed",
+            false,
+        ),
+    ] {
+        let retry = input.parse().unwrap();
+        let resealed = codec.seal(capture, &retry).unwrap();
+        let outcome = journal
+            .book(
+                Booking {
+                    meeting_digest: codec.digest(capture, &retry),
+                    sealed_link: resealed.as_bytes(),
+                    ..booking(1, 10)
+                },
+                || UtcMillis(0),
+                POLICY,
+                1,
+            )
+            .unwrap();
+        if same_identity {
+            assert!(matches!(outcome, BookOutcome::Existing(_)));
+        } else {
+            assert_eq!(outcome, BookOutcome::CaptureConflict);
+        }
+    }
+
+    let claim = journal.claim_due(|| UtcMillis(10)).unwrap().unwrap();
+    assert_eq!(claim.metadata.id, capture);
+    assert!(claim.sealed_link == sealed.as_bytes());
+    assert_eq!(
+        codec.open(claim.metadata.id, &claim.sealed_link).unwrap(),
+        link
+    );
+}
