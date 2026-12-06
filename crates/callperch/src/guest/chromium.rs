@@ -33,6 +33,8 @@ use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
 mod audio;
 
+#[cfg(all(test, unix))]
+pub(crate) use audio::FrameSpeaker;
 pub use audio::{AudioBatch, AudioFrame, PCM_SAMPLE_RATE};
 
 use super::{

@@ -7,8 +7,8 @@ use capture_core::{
 
 use crate::{
     journal::{
-        CoverageGap, CoverageGapReason, MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, TranscriptTurn,
-        valid_turn_text,
+        CoverageGap, CoverageGapReason, MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, Speaker,
+        TranscriptTurn, valid_turn_text,
     },
     runner::Observation,
 };
@@ -44,6 +44,7 @@ struct Pending {
     id: TurnId,
     interval: SampleInterval,
     result: Option<TurnResult>,
+    speaker: Option<Speaker>,
 }
 
 /// One admitted capture, starting at sample zero on a 24 kHz mono PCM16 clock.
@@ -56,6 +57,7 @@ pub struct CaptureTranscription {
     timeline: AudioTimeline,
     cursor: u64,
     open: Option<SampleInterval>,
+    open_speaker: Option<Speaker>,
     pending: VecDeque<Pending>,
     entries_left: i64,
     failure: Option<BridgeError>,
@@ -70,6 +72,7 @@ impl CaptureTranscription {
             timeline: AudioTimeline::new(RATE, sample_limit)?,
             cursor: 0,
             open: None,
+            open_speaker: None,
             pending: VecDeque::new(),
             entries_left: ENTRY_LIMIT,
             failure: None,
@@ -85,6 +88,17 @@ impl CaptureTranscription {
         &mut self,
         start: u64,
         pcm: &[i16],
+        emit: impl FnMut(Observation),
+    ) -> Result<(), BridgeError> {
+        self.push_labeled(start, pcm, None, emit).await
+    }
+
+    /// The label, if present, must cover every sample of this exact chunk.
+    pub(crate) async fn push_labeled(
+        &mut self,
+        start: u64,
+        pcm: &[i16],
+        speaker: Option<Speaker>,
         mut emit: impl FnMut(Observation),
     ) -> Result<(), BridgeError> {
         self.check_active()?;
@@ -101,7 +115,8 @@ impl CaptureTranscription {
             if let Some(gap) = chunk.missing_before {
                 self.discontinuity(gap, &mut emit).await?;
             }
-            self.append(chunk.audio, pcm, &mut emit).await
+            self.append(chunk.audio, pcm, speaker.as_ref(), &mut emit)
+                .await
         }
         .await;
         if let Err(error) = result {
@@ -171,6 +186,7 @@ impl CaptureTranscription {
 
     #[cfg(unix)]
     pub(crate) fn interrupted_input(&mut self, end: u64, mut emit: impl FnMut(Observation)) {
+        self.open_speaker = None;
         if let Ok(interval) = SampleInterval::new(self.cursor, end) {
             self.gap(interval, CoverageGapReason::AudioDropped, &mut emit);
         }
@@ -217,6 +233,7 @@ impl CaptureTranscription {
         emit: &mut impl FnMut(Observation),
     ) -> Result<(), BridgeError> {
         self.cursor = gap.samples().end;
+        self.open_speaker = None;
         self.gap(gap, CoverageGapReason::AudioDropped, emit);
         self.reserve_entry()?;
         self.commit(emit).await
@@ -226,14 +243,24 @@ impl CaptureTranscription {
         &mut self,
         interval: SampleInterval,
         mut pcm: &[i16],
+        speaker: Option<&Speaker>,
         emit: &mut impl FnMut(Observation),
     ) -> Result<(), BridgeError> {
         let mut start = interval.samples().start;
         while !pcm.is_empty() {
+            // Contiguous chunk slices partition this turn. As in
+            // attribute_speaker, every slice must cover its full range and
+            // agree on identity and visible name to publish a name.
             let turn_start = match self.open {
-                Some(open) => open.samples().start,
+                Some(open) => {
+                    if self.open_speaker.as_ref() != speaker {
+                        self.open_speaker = None;
+                    }
+                    open.samples().start
+                }
                 None => {
                     self.reserve_entry()?;
+                    self.open_speaker = speaker.cloned();
                     start
                 }
             };
@@ -268,6 +295,7 @@ impl CaptureTranscription {
             id,
             interval,
             result: None,
+            speaker: self.open_speaker.take(),
         });
         Ok(())
     }
@@ -315,17 +343,18 @@ impl CaptureTranscription {
             .front()
             .is_some_and(|turn| turn.result.is_some())
         {
-            let result = self
-                .pending
-                .pop_front()
-                .and_then(|turn| turn.result)
-                .expect("front has a result");
-            self.publish_turn(result, emit);
+            let turn = self.pending.pop_front().expect("front has a result");
+            self.publish_turn(turn.result.expect("front has a result"), turn.speaker, emit);
         }
         Ok(())
     }
 
-    fn publish_turn(&mut self, result: TurnResult, emit: &mut impl FnMut(Observation)) {
+    fn publish_turn(
+        &mut self,
+        result: TurnResult,
+        speaker: Option<Speaker>,
+        emit: &mut impl FnMut(Observation),
+    ) {
         match result.outcome {
             Ok(text) if text.len() <= MAX_TEXT_BYTES && text.trim().is_empty() => {}
             Ok(text) if valid_turn_text(&text) => {
@@ -335,7 +364,7 @@ impl CaptureTranscription {
                         start_ms,
                         end_ms,
                         text,
-                        speaker: None,
+                        speaker,
                     }));
                 } else {
                     self.coverage_gaps = true;
@@ -370,7 +399,7 @@ impl CaptureTranscription {
         self.socket = None;
         while let Some(turn) = self.pending.pop_front() {
             match turn.result {
-                Some(result) => self.publish_turn(result, emit),
+                Some(result) => self.publish_turn(result, turn.speaker, emit),
                 None => self.gap(turn.interval, CoverageGapReason::TranscriptionFailed, emit),
             }
         }
