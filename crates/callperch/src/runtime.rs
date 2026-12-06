@@ -236,7 +236,7 @@ impl<S: Supervisor + Send + 'static> Service<S> {
 }
 
 impl RuntimeError {
-    fn category(&self) -> &'static str {
+    pub fn category(&self) -> &'static str {
         match self {
             Self::Http(_) => "http",
             Self::Journal(_) | Self::Runner(RunnerError::Journal(_)) => "journal",

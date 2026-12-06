@@ -46,15 +46,18 @@ impl RealtimeSocket {
         Self::connect_to(Realtime::ENDPOINT, credential, DEADLINES).await
     }
 
+    pub fn valid_credential(credential: &str) -> bool {
+        !credential.is_empty()
+            && credential.len() <= 4096
+            && credential.bytes().all(|byte| byte.is_ascii_graphic())
+    }
+
     async fn connect_to(
         endpoint: &str,
         credential: &str,
         deadlines: Deadlines,
     ) -> Result<Self, WireError> {
-        if credential.is_empty()
-            || credential.len() > 4096
-            || !credential.bytes().all(|byte| byte.is_ascii_graphic())
-        {
+        if !Self::valid_credential(credential) {
             return Err(WireError::Unauthorized);
         }
         let mut auth = HeaderValue::from_str(&format!("Bearer {credential}"))
