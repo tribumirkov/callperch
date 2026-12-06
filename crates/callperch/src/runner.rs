@@ -1,4 +1,4 @@
-use std::{num::NonZeroU64, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use capture_core::{
     BrowserStatus, CaptureEnd, EmptyTranscript, Interruption, JoinFailure, RunEvent, RunId, Status,
@@ -27,6 +27,7 @@ pub struct Now {
     pub elapsed: Duration,
 }
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub startup_cleanup_ms: NonZeroU64,
     pub launch_ms: NonZeroU64,
@@ -243,6 +244,7 @@ impl Active {
                 return Ok(Poll::Reaping(self.key));
             }
             metadata = journal.observe(capture, run, RunEvent::BrowserReaped)?;
+            self.reap_by = None;
         }
         Ok(if metadata.capture.slot_owner().is_some() {
             Poll::Active(self.key)
@@ -312,13 +314,14 @@ impl Active {
 /// clears readiness and requires a fresh runner to recover the durable claim.
 pub struct Runner<S> {
     journal: Journal,
-    codec: MeetingLinkCodec,
+    codec: Arc<MeetingLinkCodec>,
     supervisor: S,
     readiness: Readiness,
     limits: Limits,
     startup_cleanup: Option<(RunKey, Duration)>,
     recovered: bool,
     faulted: bool,
+    stopping: bool,
     last_elapsed: Duration,
     active: Option<Active>,
 }
@@ -326,7 +329,7 @@ pub struct Runner<S> {
 impl<S: Supervisor> Runner<S> {
     pub fn new(
         journal: Journal,
-        codec: MeetingLinkCodec,
+        codec: impl Into<Arc<MeetingLinkCodec>>,
         supervisor: S,
         readiness: Readiness,
         limits: Limits,
@@ -334,13 +337,14 @@ impl<S: Supervisor> Runner<S> {
         readiness.set_ready(false);
         Self {
             journal,
-            codec,
+            codec: codec.into(),
             supervisor,
             readiness,
             limits,
             startup_cleanup: None,
             recovered: false,
             faulted: false,
+            stopping: false,
             last_elapsed: Duration::ZERO,
             active: None,
         }
@@ -348,8 +352,63 @@ impl<S: Supervisor> Runner<S> {
 
     /// The clock is sampled again under the journal write lock for due claims.
     /// A startup or cleanup poll never claims a new run in the same step.
-    pub fn poll(&mut self, mut clock: impl FnMut() -> Now) -> Result<Poll, RunnerError> {
-        let result = self.poll_inner(&mut clock);
+    pub fn poll(&mut self, clock: impl FnMut() -> Now) -> Result<Poll, RunnerError> {
+        self.poll_while(clock, || true)
+    }
+
+    pub(crate) fn poll_while(
+        &mut self,
+        mut clock: impl FnMut() -> Now,
+        running: impl Fn() -> bool,
+    ) -> Result<Poll, RunnerError> {
+        let result = self.poll_inner(&mut clock, running);
+        self.finish_step(result)
+    }
+
+    /// Stop claiming work and poll fenced cleanup of any interrupted run.
+    /// A timeout leaves the claim durable for recovery on the next startup.
+    pub fn shutdown(&mut self, now: Now, deadline: Duration) -> Result<Poll, RunnerError> {
+        self.stopping = true;
+        self.readiness.set_ready(false);
+        let result = self.shutdown_inner(now, deadline);
+        self.finish_step(result)
+    }
+
+    fn shutdown_inner(&mut self, now: Now, deadline: Duration) -> Result<Poll, RunnerError> {
+        self.check_clock(now)?;
+        let Some(key) = self.durable_run()? else {
+            self.active = None;
+            return Ok(Poll::Idle);
+        };
+        let by = self
+            .startup_cleanup
+            .map_or(deadline, |(_, by)| deadline.min(by));
+        let by = self
+            .active
+            .as_ref()
+            .and_then(|active| active.reap_by)
+            .map_or(by, |reap_by| by.min(reap_by));
+        let utc = self
+            .active
+            .as_ref()
+            .map_or(now.utc, |active| active.utc_at(now));
+        if self.reap_interrupted(key, Now { utc, ..now }, by)? {
+            self.active = None;
+            Ok(Poll::Idle)
+        } else {
+            Ok(Poll::Reaping(key))
+        }
+    }
+
+    pub(crate) fn sweep_expired(
+        &mut self,
+        clock: impl FnOnce() -> UtcMillis,
+    ) -> Result<(), RunnerError> {
+        let result = self
+            .journal
+            .sweep_expired(clock)
+            .map(|_| ())
+            .map_err(Into::into);
         self.finish_step(result)
     }
 
@@ -374,7 +433,8 @@ impl<S: Supervisor> Runner<S> {
         if self.faulted {
             return Err(RunnerError::Faulted);
         }
-        if self.active.as_ref().is_none_or(|active| active.key != key)
+        if self.stopping
+            || self.active.as_ref().is_none_or(|active| active.key != key)
             || now.elapsed < self.last_elapsed
         {
             return Ok(EventStatus::Rejected);
@@ -393,9 +453,16 @@ impl<S: Supervisor> Runner<S> {
         }
     }
 
-    fn poll_inner(&mut self, clock: &mut impl FnMut() -> Now) -> Result<Poll, RunnerError> {
+    fn poll_inner(
+        &mut self,
+        clock: &mut impl FnMut() -> Now,
+        running: impl Fn() -> bool,
+    ) -> Result<Poll, RunnerError> {
         let now = clock();
         self.check_clock(now)?;
+        if self.stopping || !running() {
+            return Ok(Poll::Idle);
+        }
         if !self.recovered {
             return self.recover(now);
         }
@@ -403,9 +470,9 @@ impl<S: Supervisor> Runner<S> {
             return self.advance(now);
         }
         let mut claimed_at = now;
-        let claim = self.journal.claim_due(|| {
+        let claim = self.journal.claim_due_while(|| {
             claimed_at = clock();
-            claimed_at.utc
+            running().then_some(claimed_at.utc)
         })?;
         self.check_clock(claimed_at)?;
         let Some(claim) = claim else {
@@ -428,6 +495,9 @@ impl<S: Supervisor> Runner<S> {
         let admit_by = active.admit_by;
         let stop_at = active.stop_at;
         self.active = Some(active);
+        if !running() {
+            return Ok(Poll::Active(key));
+        }
         if metadata.capture.slot_owner() != Some(key.run)
             || metadata.capture.status() == Status::Cancelling
             || now.elapsed >= launch_by
@@ -460,14 +530,7 @@ impl<S: Supervisor> Runner<S> {
     }
 
     fn recover(&mut self, now: Now) -> Result<Poll, RunnerError> {
-        if let Some(metadata) = self.journal.active_capture()? {
-            let key = RunKey {
-                capture: metadata.id,
-                run: metadata
-                    .capture
-                    .slot_owner()
-                    .ok_or(RunnerError::UnexpectedClaim)?,
-            };
+        if let Some(key) = self.durable_run()? {
             let (expected, by) = *self.startup_cleanup.get_or_insert((
                 key,
                 now.elapsed
@@ -476,22 +539,61 @@ impl<S: Supervisor> Runner<S> {
             if expected != key {
                 return Err(RunnerError::UnexpectedClaim);
             }
-            if now.elapsed >= by {
-                return Err(RunnerError::CleanupTimeout(key));
-            }
-            if self.supervisor.reap(key, by)? == ReapStatus::Pending {
+            if !self.reap_interrupted(key, now, by)? {
                 return Ok(Poll::Recovering(key));
             }
-            self.journal
-                .recover_reaped(key.capture, key.run, || now.utc)?;
-        } else if self.startup_cleanup.is_some() {
-            return Err(RunnerError::UnexpectedClaim);
         } else {
+            // DELETE can release a finalizing claim whose browser was already reaped.
+            if let Some((key, _)) = self.startup_cleanup
+                && !released(&self.load_capture(key)?)
+            {
+                return Err(RunnerError::UnexpectedClaim);
+            }
             self.journal.check_writable()?;
         }
+        self.startup_cleanup = None;
         self.recovered = true;
         self.readiness.set_ready(true);
         Ok(Poll::Idle)
+    }
+
+    fn durable_run(&self) -> Result<Option<RunKey>, RunnerError> {
+        let Some(metadata) = self.journal.active_capture()? else {
+            return Ok(None);
+        };
+        Ok(Some(RunKey {
+            capture: metadata.id,
+            run: metadata
+                .capture
+                .slot_owner()
+                .ok_or(RunnerError::UnexpectedClaim)?,
+        }))
+    }
+
+    fn reap_interrupted(
+        &mut self,
+        key: RunKey,
+        now: Now,
+        by: Duration,
+    ) -> Result<bool, RunnerError> {
+        if now.elapsed >= by {
+            return Err(RunnerError::CleanupTimeout(key));
+        }
+        if self.supervisor.reap(key, by)? == ReapStatus::Pending {
+            return Ok(false);
+        }
+        match self
+            .journal
+            .recover_reaped(key.capture, key.run, || now.utc)
+        {
+            Ok(_) => Ok(true),
+            Err(JournalError::Transition(TransitionError::StaleRun))
+                if released(&self.load_capture(key)?) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn load_capture(&self, key: RunKey) -> Result<Metadata, RunnerError> {

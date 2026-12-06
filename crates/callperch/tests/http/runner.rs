@@ -585,3 +585,43 @@ fn synthetic_runner_releases_reaped_finalization_on_publish_or_cancel() {
         }
     });
 }
+
+#[test]
+fn shutdown_preserves_committed_text_after_browser_was_already_reaped() {
+    run(async {
+        let fixture = Fixture::new();
+        let app = scheduled_app(&fixture, true).await;
+        let driver = Synthetic::new(&fixture);
+        let mut runner = driver.runner(&fixture);
+        let key = start(&mut runner);
+        capture_audio(&mut runner, key);
+        assert_eq!(
+            runner.observe(key, at(6, START), turn(1, 100)).unwrap(),
+            EventStatus::Turn(TurnWrite::Inserted)
+        );
+        apply(
+            &mut runner,
+            key,
+            7,
+            Observation::End(CaptureEnd::MeetingEnded),
+        );
+        driver.confirm_reaping();
+        assert_eq!(runner.poll(|| at(8, START)).unwrap(), Poll::Active(key));
+
+        // The original teardown deadline has passed while finalization is open.
+        assert_eq!(
+            runner
+                .shutdown(at(40_000, START), Duration::from_secs(41))
+                .unwrap(),
+            Poll::Idle
+        );
+        assert_eq!(runner.poll(|| at(40_001, 4_920_000)).unwrap(), Poll::Idle);
+        assert_eq!(
+            state(&fixture, A),
+            (Status::Partial, Some(Reason::RestartInterrupted))
+        );
+        assert_eq!(state(&fixture, B).0, Status::Scheduled);
+        assert_eq!(driver.0.borrow().launches, [key]);
+        assert_eq!(download(&app, TRANSCRIPT, &[AUTH]).await.0, StatusCode::OK);
+    });
+}

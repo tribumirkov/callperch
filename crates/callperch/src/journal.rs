@@ -234,10 +234,20 @@ impl Journal {
         &mut self,
         clock: impl FnOnce() -> UtcMillis,
     ) -> Result<Option<Claim>, JournalError> {
+        self.claim_due_while(|| Some(clock()))
+    }
+
+    /// Returning no time under the write lock leaves the queue untouched.
+    pub(crate) fn claim_due_while(
+        &mut self,
+        clock: impl FnOnce() -> Option<UtcMillis>,
+    ) -> Result<Option<Claim>, JournalError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock();
+        let Some(now) = clock() else {
+            return Ok(None);
+        };
         expire_queued(&tx, now)?;
         let id = tx
             .query_row(

@@ -6,7 +6,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
@@ -28,7 +28,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use tokio::{net::TcpListener, sync::Mutex, task::spawn_blocking};
+use tokio::{sync::Mutex, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
@@ -43,18 +43,30 @@ const MAX_BODY_BYTES: usize = 32 * 1024;
 const MIN_BEARER_BYTES: usize = 32;
 const MAX_BEARER_BYTES: usize = 512;
 
+const NOT_READY: u8 = 0;
+const READY: u8 = 1;
+const STOPPED: u8 = 2;
+
 #[derive(Clone, Default)]
-pub struct Readiness(Arc<AtomicBool>);
+pub struct Readiness(Arc<AtomicU8>);
 
 impl Readiness {
     /// Set after successful recovery and validation, and clear before shutdown
     /// or when the runner can no longer accept work.
     pub fn set_ready(&self, ready: bool) {
-        self.0.store(ready, Ordering::Release);
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state != STOPPED).then_some(if ready { READY } else { NOT_READY })
+            });
+    }
+
+    pub(crate) fn stop(&self) {
+        self.0.store(STOPPED, Ordering::Release);
     }
 
     fn is_ready(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == READY
     }
 }
 
@@ -78,7 +90,7 @@ struct Api(Arc<ApiState>);
 
 struct ApiState {
     journal: Arc<Mutex<Journal>>,
-    codec: MeetingLinkCodec,
+    codec: Arc<MeetingLinkCodec>,
     auth: Bearer,
     policy: SchedulingPolicy,
     clock: fn() -> UtcMillis,
@@ -99,7 +111,7 @@ pub fn router(
         .map_err(|_| RouterError::InvalidSchedulePolicy)?;
     Ok(router_with_bearer(
         journal,
-        codec,
+        Arc::new(codec),
         Bearer::new(bearer_credential)?,
         policy,
         clock,
@@ -109,7 +121,7 @@ pub fn router(
 
 pub(crate) fn router_with_bearer(
     journal: Journal,
-    codec: MeetingLinkCodec,
+    codec: Arc<MeetingLinkCodec>,
     auth: Bearer,
     policy: SchedulingPolicy,
     clock: fn() -> UtcMillis,
@@ -146,11 +158,14 @@ pub(crate) fn router_with_bearer(
 }
 
 /// Serve the private API on a caller-owned listener until shutdown is signalled.
-pub async fn serve(
-    listener: TcpListener,
+pub async fn serve<L: axum::serve::Listener>(
+    listener: L,
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    L::Addr: std::fmt::Debug,
+{
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await

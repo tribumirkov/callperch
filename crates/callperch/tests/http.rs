@@ -845,6 +845,9 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
 #[path = "http/runner.rs"]
 mod runner;
 
+#[path = "http/runtime.rs"]
+mod runtime;
+
 async fn socket_request(addr: SocketAddr, request: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -853,7 +856,14 @@ async fn socket_request(addr: SocketAddr, request: &str) -> (u16, Value) {
     let response = String::from_utf8(response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
+    (
+        status,
+        if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body).unwrap()
+        },
+    )
 }
 
 #[test]
