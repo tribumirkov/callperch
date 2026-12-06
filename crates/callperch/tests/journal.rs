@@ -104,13 +104,13 @@ fn schema_reopens_and_future_version_is_rejected() {
     let schema: i64 = inspect
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 4);
-    inspect.pragma_update(None, "user_version", 5).unwrap();
+    assert_eq!(schema, 5);
+    inspect.pragma_update(None, "user_version", 6).unwrap();
     assert!(matches!(
         Journal::open(db.path()),
-        Err(JournalError::UnsupportedSchema(5))
+        Err(JournalError::UnsupportedSchema(6))
     ));
-    inspect.pragma_update(None, "user_version", 4).unwrap();
+    inspect.pragma_update(None, "user_version", 5).unwrap();
     assert_eq!(db.open().status(id(1)).unwrap(), status);
 }
 

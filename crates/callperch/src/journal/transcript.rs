@@ -1,10 +1,11 @@
 use std::fmt;
 
-use capture_core::{EmptyTranscript, FinalTranscript, Reason, ResultStatus};
+use capture_core::{CaptureEnd, EmptyTranscript, FinalTranscript, Reason, ResultStatus};
 
 use super::*;
 
 const LEASE_MS: i64 = 24 * 60 * 60 * 1_000;
+const MAX_GAPS: i64 = 4_096;
 const MAX_TURNS: i64 = 4_096;
 const MAX_TEXT_BYTES: usize = 8_192;
 const MAX_SPEAKER_BYTES: usize = 256;
@@ -74,6 +75,49 @@ pub enum Finalize {
     TimedOut,
 }
 
+/// UTC observations supplied by the runner independently of audio offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureObservation {
+    AudioReady(UtcMillis),
+    CaptureEnded { end: CaptureEnd, at: UtcMillis },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoverageGapReason {
+    AudioDropped,
+    TranscriptionFailed,
+}
+
+impl CoverageGapReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AudioDropped => "audio_dropped",
+            Self::TranscriptionFailed => "transcription_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoverageGap {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub reason: CoverageGapReason,
+}
+
+impl CoverageGap {
+    fn valid(self, duration_ms: i64) -> bool {
+        self.start_ms >= 0 && self.start_ms < self.end_ms && self.end_ms <= duration_ms
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TranscriptTimes {
+    pub capture_started_at: Option<UtcMillis>,
+    pub capture_ended_at: Option<UtcMillis>,
+    pub finalized_at: Option<UtcMillis>,
+    pub expires_at: UtcMillis,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum TranscriptRead {
     Unknown,
@@ -87,14 +131,23 @@ pub enum TranscriptRead {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct TranscriptSnapshot {
-    expires_at: UtcMillis,
+    times: TranscriptTimes,
+    gaps: Vec<CoverageGap>,
     reason: Option<Reason>,
     turns: Vec<TranscriptTurn>,
 }
 
 impl TranscriptSnapshot {
     pub fn expires_at(&self) -> UtcMillis {
-        self.expires_at
+        self.times.expires_at
+    }
+
+    pub fn times(&self) -> TranscriptTimes {
+        self.times
+    }
+
+    pub fn coverage_gaps(&self) -> &[CoverageGap] {
+        &self.gaps
     }
 
     /// A partial result carries its reason. A completed result has no reason.
@@ -102,12 +155,89 @@ impl TranscriptSnapshot {
         self.reason
     }
 
+    /// Audio order, with equal ranges ordered by the original turn ID.
     pub fn turns(&self) -> &[TranscriptTurn] {
         &self.turns
     }
 }
 
 impl Journal {
+    /// Apply the lifecycle transition and record its observed boundary atomically.
+    /// An end before usable audio starts still transitions the capture, with no
+    /// audio coverage boundary to record.
+    pub fn observe_capture(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        observation: CaptureObservation,
+    ) -> Result<Metadata, JournalError> {
+        self.update_run(id, run, |db, capture| {
+            let was_capturing = capture.status() == Status::Capturing;
+            let event = match observation {
+                CaptureObservation::AudioReady(_) => RunEvent::AudioReady,
+                CaptureObservation::CaptureEnded { end, .. } => RunEvent::CaptureEnded(end),
+            };
+            capture
+                .observe(run, event)
+                .map_err(JournalError::Transition)?;
+            match observation {
+                CaptureObservation::AudioReady(at) => {
+                    db.execute(
+                        "UPDATE captures SET capture_started_at = ?2 WHERE id = ?1",
+                        params![id.0, at.0],
+                    )?;
+                }
+                CaptureObservation::CaptureEnded { at, .. } if was_capturing => {
+                    validate_capture_time(db, id, at)?;
+                    db.execute(
+                        "UPDATE captures SET capture_ended_at = ?2 WHERE id = ?1",
+                        params![id.0, at.0],
+                    )?;
+                }
+                CaptureObservation::CaptureEnded { .. } => {}
+            }
+            Ok(())
+        })
+    }
+
+    /// Record a known loss interval on the audio timeline. Repeating an
+    /// identical interval is idempotent.
+    pub fn write_coverage_gap(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        gap: CoverageGap,
+    ) -> Result<(), JournalError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let metadata = load_run(&tx, id, run)?;
+        if !metadata.capture.accepts_transcript_write(run) {
+            return Err(JournalError::Transition(TransitionError::InvalidPhase));
+        }
+        if !gap.valid(duration_ms(&metadata)?) {
+            return Err(JournalError::InvalidCoverageGap);
+        }
+        let inserted = tx.execute(
+            "INSERT INTO transcript_gaps (capture_id, start_ms, end_ms, reason)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (capture_id, start_ms, end_ms, reason) DO NOTHING",
+            params![id.0, gap.start_ms, gap.end_ms, gap.reason.as_str()],
+        )?;
+        if inserted != 0 {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM transcript_gaps WHERE capture_id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )?;
+            if count > MAX_GAPS {
+                return Err(JournalError::TranscriptLimit);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn write_turn(
         &mut self,
         id: CaptureId,
@@ -182,7 +312,9 @@ impl Journal {
                     empty_reason,
                 } => RunEvent::Publish(match text {
                     CommittedText::Absent => FinalTranscript::Empty(empty_reason),
-                    CommittedText::Usable => FinalTranscript::Usable { coverage_gaps },
+                    CommittedText::Usable => FinalTranscript::Usable {
+                        coverage_gaps: coverage_gaps || has_gaps(db, id)?,
+                    },
                 }),
                 Finalize::TimedOut => RunEvent::FinalizationTimedOut(text),
             };
@@ -289,7 +421,17 @@ fn read_turn(row: &Row<'_>) -> rusqlite::Result<TranscriptTurn> {
 }
 
 fn snapshot(db: &Connection, metadata: &Metadata) -> Result<TranscriptSnapshot, JournalError> {
-    let expires_at = deadline(db, metadata.id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let times = db.query_row(
+        "SELECT capture_started_at, capture_ended_at, transcript_finalized_at, transcript_expires_at
+         FROM captures WHERE id = ?1",
+        [metadata.id.0],
+        |row| Ok(TranscriptTimes {
+            capture_started_at: row.get::<_, Option<i64>>(0)?.map(UtcMillis),
+            capture_ended_at: row.get::<_, Option<i64>>(1)?.map(UtcMillis),
+            finalized_at: row.get::<_, Option<i64>>(2)?.map(UtcMillis),
+            expires_at: UtcMillis(row.get(3)?),
+        }),
+    )?;
     let duration = duration_ms(metadata)?;
     let mut query = db.prepare(
         "SELECT turn_id, start_ms, end_ms, text, speaker_id, display_name
@@ -306,10 +448,65 @@ fn snapshot(db: &Connection, metadata: &Metadata) -> Result<TranscriptSnapshot, 
         return Err(rusqlite::Error::InvalidQuery.into());
     }
     Ok(TranscriptSnapshot {
-        expires_at,
+        times,
+        gaps: read_gaps(db, metadata.id, duration)?,
         reason: metadata.capture.reason(),
         turns,
     })
+}
+
+fn read_gaps(
+    db: &Connection,
+    id: CaptureId,
+    duration_ms: i64,
+) -> rusqlite::Result<Vec<CoverageGap>> {
+    let mut query = db.prepare(
+        "SELECT start_ms, end_ms, reason FROM transcript_gaps WHERE capture_id = ?1
+         ORDER BY start_ms, end_ms, reason LIMIT ?2",
+    )?;
+    let gaps = query
+        .query_map(params![id.0, MAX_GAPS + 1], |row| {
+            let reason = match row.get::<_, String>(2)?.as_str() {
+                "audio_dropped" => CoverageGapReason::AudioDropped,
+                "transcription_failed" => CoverageGapReason::TranscriptionFailed,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(CoverageGap {
+                start_ms: row.get(0)?,
+                end_ms: row.get(1)?,
+                reason,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if gaps.len() > MAX_GAPS as usize || gaps.iter().any(|gap| !gap.valid(duration_ms)) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(gaps)
+}
+
+fn has_gaps(db: &Connection, id: CaptureId) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM transcript_gaps WHERE capture_id = ?1)",
+        [id.0],
+        |row| row.get(0),
+    )
+}
+
+fn validate_capture_time(
+    db: &Connection,
+    id: CaptureId,
+    at: UtcMillis,
+) -> Result<(), JournalError> {
+    let out_of_order: bool = db.query_row(
+        "SELECT COALESCE(capture_started_at > ?2, 0) OR COALESCE(capture_ended_at > ?2, 0)
+         FROM captures WHERE id = ?1",
+        params![id.0, at.0],
+        |row| row.get(0),
+    )?;
+    if out_of_order {
+        return Err(JournalError::InvalidCaptureTime);
+    }
+    Ok(())
 }
 
 pub(super) fn committed_text(db: &Connection, id: CaptureId) -> rusqlite::Result<CommittedText> {
@@ -334,14 +531,16 @@ pub(super) fn start_lease(
         .0
         .checked_add(LEASE_MS)
         .ok_or(JournalError::TimestampOverflow)?;
+    validate_capture_time(db, id, now)?;
     db.execute(
-        "UPDATE captures SET transcript_expires_at = ?2 WHERE id = ?1",
-        params![id.0, expires],
+        "UPDATE captures SET transcript_expires_at = ?2, transcript_finalized_at = ?3 WHERE id = ?1",
+        params![id.0, expires, now.0],
     )?;
     Ok(())
 }
 
 pub(super) fn remove_payload(db: &Connection, id: CaptureId) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM transcript_gaps WHERE capture_id = ?1", [id.0])?;
     db.execute("DELETE FROM transcript_turns WHERE capture_id = ?1", [id.0])?;
     db.execute(
         "UPDATE captures SET transcript_expires_at = NULL WHERE id = ?1",

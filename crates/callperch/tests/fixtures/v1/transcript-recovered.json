@@ -1,0 +1,17 @@
+{
+  "capture_id": "290d07d6-0e61-4d74-b633-eefe57d3d8e2",
+  "status": "partial",
+  "reason": "restart_interrupted",
+  "source": "meeting_audio",
+  "timestamp_basis": "captured_audio",
+  "capture_started_at": "1970-01-01T01:00:00.2Z",
+  "capture_ended_at": null,
+  "finalized_at": "1970-01-01T01:00:01.3Z",
+  "expires_at": "1970-01-02T01:00:01.3Z",
+  "coverage_gaps": [
+    { "start_ms": 20, "end_ms": 30, "reason": "transcription_failed" }
+  ],
+  "segments": [
+    { "sequence": 1, "start_ms": 10, "end_ms": 20, "speaker": null, "text": "Recovered." }
+  ]
+}
