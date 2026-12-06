@@ -158,7 +158,10 @@ fn client(sidecar: &Sidecar, observations: Observations, endpoint: String) -> Br
     )
 }
 
-async fn ready(sidecar: &Sidecar, events: &mut mpsc::Receiver<SupervisorEvent>) -> ControlSocket {
+async fn admitted(
+    sidecar: &Sidecar,
+    events: &mut mpsc::Receiver<SupervisorEvent>,
+) -> ControlSocket {
     let (mut socket, request) = sidecar.request().await;
     assert!(matches!(request.body, Request::Launch { .. }));
     for body in [
@@ -168,13 +171,18 @@ async fn ready(sidecar: &Sidecar, events: &mut mpsc::Receiver<SupervisorEvent>) 
         Response::BrowserStarted,
         Response::Lobby,
         Response::Admitted,
-        Response::AudioReady,
     ] {
         send(&mut socket, body).await;
     }
     assert!(matches!(event(events).await, Observation::BrowserStarted));
     assert!(matches!(event(events).await, Observation::Lobby));
     assert!(matches!(event(events).await, Observation::Admitted));
+    socket
+}
+
+async fn ready(sidecar: &Sidecar, events: &mut mpsc::Receiver<SupervisorEvent>) -> ControlSocket {
+    let mut socket = admitted(sidecar, events).await;
+    send(&mut socket, Response::AudioReady).await;
     assert!(matches!(event(events).await, Observation::AudioReady));
     socket
 }
@@ -187,12 +195,26 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
     let mut supervisor = client(&sidecar, observations, endpoint);
     assert_eq!(submit(&mut supervisor).unwrap(), LaunchStatus::Requested);
     let mut backend = timeout(WAIT, backend).await.unwrap().unwrap();
-    let mut socket = ready(&sidecar, &mut events).await;
+    let mut socket = admitted(&sidecar, &mut events).await;
+    for (start_sample, end_sample) in [(0, 24), (24, 48)] {
+        send(
+            &mut socket,
+            Response::AudioLoss {
+                start_sample,
+                end_sample,
+            },
+        )
+        .await;
+    }
+    send(&mut socket, Response::AudioReady).await;
+    assert!(matches!(event(&mut events).await, Observation::AudioReady));
+    assert!(matches!(event(&mut events).await, Observation::Gap(gap)
+        if gap.start_ms == 0 && gap.end_ms == 2));
 
     send(
         &mut socket,
         Response::Audio {
-            start_sample: 0,
+            start_sample: 48,
             sample_count: 48,
             pcm16le: vec![1; 96],
         },
@@ -205,8 +227,8 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
     send(
         &mut socket,
         Response::AudioLoss {
-            start_sample: 48,
-            end_sample: 96,
+            start_sample: 96,
+            end_sample: 144,
         },
     )
     .await;
@@ -215,7 +237,7 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
         "input_audio_buffer.commit"
     );
     assert!(matches!(event(&mut events).await, Observation::Gap(gap)
-        if gap.start_ms == 2 && gap.end_ms == 4));
+        if gap.start_ms == 4 && gap.end_ms == 6));
     send(
         &mut socket,
         Response::Ended {
@@ -248,7 +270,7 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
     .await;
     text(&mut backend, json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"a","content_index":0,"transcript":"synthetic final"})).await;
     assert!(matches!(event(&mut events).await, Observation::Turn(turn)
-        if turn.start_ms == 0 && turn.end_ms == 2 && turn.text == "synthetic final" && turn.speaker.is_none()));
+        if turn.start_ms == 2 && turn.end_ms == 4 && turn.text == "synthetic final" && turn.speaker.is_none()));
     assert!(matches!(
         event(&mut events).await,
         Observation::TranscriptFinished {

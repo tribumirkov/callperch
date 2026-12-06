@@ -58,6 +58,7 @@ impl Capture {
         let stop = self.observations.instant(self.stop_at);
         let mut guest = Guest::Starting;
         let mut cursor = 0;
+        let mut initial_loss_end = 0;
         let end = loop {
             let by = match guest {
                 Guest::Starting => self.observations.instant(self.launch_by),
@@ -82,7 +83,7 @@ impl Capture {
                     }
                 }
             };
-            let frame = match frame {
+            let mut frame = match frame {
                 None => break CaptureEnd::Interrupted(Interruption::TranscriptionFailed),
                 Some(Ok(frame)) if Instant::now() < by => frame.body,
                 Some(Ok(_) | Err(ProtocolError::TimedOut)) => match guest {
@@ -95,7 +96,15 @@ impl Capture {
                 if !self.emit(event).await {
                     return;
                 }
-                continue;
+                if guest != Guest::Ready || initial_loss_end == 0 {
+                    continue;
+                }
+                // The journal can accept coverage gaps once AudioReady has
+                // been emitted. Replay the bounded initial sample prefix now.
+                frame = Response::AudioLoss {
+                    start_sample: 0,
+                    end_sample: initial_loss_end,
+                };
             }
 
             let result = match frame {
@@ -107,6 +116,13 @@ impl Capture {
                 // A mixed PCM stream and a platform activity indicator alone
                 // do not establish which participant spoke a given turn.
                 Response::Speaker { .. } if matches!(guest, Guest::Admitted | Guest::Ready) => {
+                    continue;
+                }
+                Response::AudioLoss {
+                    start_sample,
+                    end_sample,
+                } if guest == Guest::Admitted && start_sample == initial_loss_end => {
+                    initial_loss_end = end_sample;
                     continue;
                 }
                 Response::Audio {
