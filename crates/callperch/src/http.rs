@@ -2,6 +2,7 @@
 //! controls readiness independently of slot occupancy.
 
 use std::{
+    io,
     num::NonZeroU32,
     sync::{
         Arc,
@@ -27,7 +28,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio::{net::TcpListener, sync::Mutex, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
@@ -57,6 +58,7 @@ impl Readiness {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchedulingPolicy {
     pub schedule: SchedulePolicy,
     pub pending_capacity: NonZeroU32,
@@ -95,10 +97,28 @@ pub fn router(
         .schedule
         .validate()
         .map_err(|_| RouterError::InvalidSchedulePolicy)?;
+    Ok(router_with_bearer(
+        journal,
+        codec,
+        Bearer::new(bearer_credential)?,
+        policy,
+        clock,
+        readiness,
+    ))
+}
+
+pub(crate) fn router_with_bearer(
+    journal: Journal,
+    codec: MeetingLinkCodec,
+    auth: Bearer,
+    policy: SchedulingPolicy,
+    clock: fn() -> UtcMillis,
+    readiness: Readiness,
+) -> Router {
     let api = Api(Arc::new(ApiState {
         journal: Arc::new(Mutex::new(journal)),
         codec,
-        auth: Bearer::new(bearer_credential)?,
+        auth,
         policy,
         clock,
         readiness,
@@ -118,20 +138,31 @@ pub fn router(
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
         .route_layer(middleware::from_fn(transcript::no_store));
-    Ok(captures
+    captures
         .merge(downloads)
         .route("/healthz", get(|| async { probe(StatusCode::OK, "ok") }))
         .route("/readyz", get(ready))
-        .with_state(api))
+        .with_state(api)
 }
 
-struct Bearer {
+/// Serve the private API on a caller-owned listener until shutdown is signalled.
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+pub(crate) struct Bearer {
     key: hmac::Key,
     tag: hmac::Tag,
 }
 
 impl Bearer {
-    fn new(credential: &str) -> Result<Self, RouterError> {
+    pub(crate) fn new(credential: &str) -> Result<Self, RouterError> {
         let value = credential.trim_end_matches('=');
         if value.len() < MIN_BEARER_BYTES
             || credential.len() > MAX_BEARER_BYTES
