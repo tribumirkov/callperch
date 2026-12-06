@@ -4,6 +4,8 @@ pub mod browser_control;
 pub mod browser_process;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 pub mod browser_sidecar;
+#[cfg(unix)]
+pub mod browser_supervisor;
 pub mod config;
 pub mod guest;
 pub mod http;

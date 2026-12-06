@@ -100,7 +100,7 @@ enum Event {
     #[serde(rename = "conversation.item.input_audio_transcription.failed")]
     Failed { item_id: String, content_index: u32 },
     #[serde(rename = "error")]
-    Error,
+    Error { error: Option<SessionError> },
     #[serde(
         rename = "conversation.item.added",
         alias = "conversation.item.done",
@@ -108,6 +108,24 @@ enum Event {
         alias = "rate_limits.updated"
     )]
     Metadata,
+}
+
+#[derive(Deserialize)]
+struct SessionError {
+    code: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl SessionError {
+    fn category(&self) -> WireError {
+        match (self.code.as_deref(), self.kind.as_deref()) {
+            (Some("invalid_api_key"), _) => WireError::Unauthorized,
+            (Some("insufficient_quota" | "rate_limit_exceeded"), _)
+            | (_, Some("insufficient_quota" | "rate_limit_exceeded")) => WireError::Quota,
+            _ => WireError::Backend,
+        }
+    }
 }
 
 fn present_predecessor<'de, D: serde::Deserializer<'de>>(
@@ -316,7 +334,11 @@ impl Realtime {
         }
         let event = serde_json::from_slice(bytes).map_err(|_| WireError::Protocol)?;
         match event {
-            Event::Error => return Err(WireError::Backend),
+            Event::Error { error } => {
+                return Err(error
+                    .as_ref()
+                    .map_or(WireError::Backend, SessionError::category));
+            }
             Event::Created if matches!(self.phase, Phase::Initial | Phase::Updating) => {
                 return Ok(None);
             }

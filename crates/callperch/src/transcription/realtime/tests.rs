@@ -294,3 +294,19 @@ fn session_budget_preserves_tombstones_instead_of_rebinding_stale_acks() {
     );
     assert_eq!(receive(&mut adapter, final_event("0", "")), Ok(None));
 }
+
+#[test]
+fn session_errors_preserve_only_actionable_categories() {
+    for (code, expected) in [
+        ("invalid_api_key", WireError::Unauthorized),
+        ("insufficient_quota", WireError::Quota),
+        ("rate_limit_exceeded", WireError::Quota),
+        ("unknown", WireError::Backend),
+    ] {
+        let mut adapter = Realtime::default();
+        adapter.session_update().unwrap();
+        let event = json!({"type": "error", "error": {"code": code, "message": "synthetic sensitive text"}});
+        assert_eq!(adapter.receive(event.to_string().as_bytes()), Err(expected));
+        assert_eq!(adapter.session_update().unwrap_err(), expected);
+    }
+}

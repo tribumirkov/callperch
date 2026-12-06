@@ -39,6 +39,10 @@ pub enum BrowserStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JoinFailure {
+    TranscriptionUnauthorized,
+    TranscriptionQuota,
+    TranscriptionPreflightTimeout,
+    TranscriptionUnavailable,
     BrowserLaunchFailed,
     BrowserLaunchTimeout,
     AdmissionDenied,
@@ -365,7 +369,7 @@ impl Capture {
                 self.finish(run, Outcome::Failed(Reason::AudioReadinessTimeout));
                 return Ok(());
             }
-            (Phase::Admitted, RunEvent::CaptureEnded(end)) => {
+            (Phase::Joining | Phase::Lobby | Phase::Admitted, RunEvent::CaptureEnded(end)) => {
                 let reason = match end {
                     CaptureEnd::MeetingEnded => Reason::Empty(EmptyTranscript::NoIncomingAudio),
                     CaptureEnd::Interrupted(reason) => Reason::Interrupted(reason),
@@ -393,9 +397,12 @@ impl Capture {
 
     fn valid_join_failure(phase: Phase, browser: BrowserStatus, failure: JoinFailure) -> bool {
         match failure {
-            JoinFailure::BrowserLaunchFailed | JoinFailure::BrowserLaunchTimeout => {
-                browser == BrowserStatus::NotStarted
-            }
+            JoinFailure::BrowserLaunchFailed
+            | JoinFailure::BrowserLaunchTimeout
+            | JoinFailure::TranscriptionUnauthorized
+            | JoinFailure::TranscriptionQuota
+            | JoinFailure::TranscriptionPreflightTimeout
+            | JoinFailure::TranscriptionUnavailable => browser == BrowserStatus::NotStarted,
             JoinFailure::LobbyTimeout => phase == Phase::Lobby,
             JoinFailure::AdmissionTimeout => {
                 phase == Phase::Joining && browser == BrowserStatus::Running

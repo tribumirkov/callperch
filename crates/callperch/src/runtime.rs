@@ -42,10 +42,38 @@ pub struct Observations {
 }
 
 impl Observations {
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture() -> (Self, mpsc::Receiver<SupervisorEvent>) {
+        let (sender, events) = mpsc::channel(OBSERVATION_CAPACITY);
+        (
+            Self {
+                sender,
+                epoch: Instant::now(),
+            },
+            events,
+        )
+    }
+
     /// Supervisor deadlines use this elapsed clock. Observation payloads carry no
     /// timestamps for enforcing those deadlines.
     pub fn elapsed(&self) -> Duration {
         self.epoch.elapsed()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn instant(&self, deadline: Duration) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self.epoch + deadline)
+    }
+
+    /// Backpressure the async producer without blocking the runner.
+    #[cfg(unix)]
+    pub(crate) async fn send(&self, event: SupervisorEvent) -> bool {
+        self.sender.send(event).await.is_ok()
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
     }
 
     /// Keep a full event for retry or handle overload at the adapter boundary.

@@ -101,6 +101,10 @@ fn ordinary_capture_projects_each_phase_and_publishes_during_teardown() {
 #[test]
 fn join_failures_have_distinct_reasons_and_require_reaping_even_before_launch() {
     for (failure, events) in [
+        (JoinFailure::TranscriptionUnauthorized, &[][..]),
+        (JoinFailure::TranscriptionQuota, &[][..]),
+        (JoinFailure::TranscriptionPreflightTimeout, &[][..]),
+        (JoinFailure::TranscriptionUnavailable, &[][..]),
         (JoinFailure::BrowserLaunchFailed, &[][..]),
         (JoinFailure::BrowserLaunchTimeout, &[][..]),
         (

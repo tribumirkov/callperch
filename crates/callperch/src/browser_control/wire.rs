@@ -36,6 +36,14 @@ pub(super) enum ReapAck {
 #[derive(Deserialize, Serialize)]
 #[serde(remote = "JoinFailure", rename_all = "snake_case")]
 pub(super) enum GuestJoinFailure {
+    #[serde(skip)]
+    TranscriptionUnauthorized,
+    #[serde(skip)]
+    TranscriptionQuota,
+    #[serde(skip)]
+    TranscriptionPreflightTimeout,
+    #[serde(skip)]
+    TranscriptionUnavailable,
     BrowserLaunchFailed,
     BrowserLaunchTimeout,
     AdmissionDenied,

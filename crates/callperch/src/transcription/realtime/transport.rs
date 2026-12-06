@@ -28,7 +28,7 @@ const DEADLINES: Deadlines = Deadlines {
 };
 
 /// A negotiated transcription connection. The caller serializes audio and reads
-/// through this connection. Cancelling an in-flight operation closes the socket.
+/// through this connection. Cancelling an in-flight public operation closes the socket.
 pub struct RealtimeSocket {
     adapter: Realtime,
     socket: Option<Socket>,
@@ -36,6 +36,11 @@ pub struct RealtimeSocket {
 }
 
 impl RealtimeSocket {
+    #[cfg(all(test, unix))]
+    pub(crate) async fn connect_fixture(endpoint: &str) -> Result<Self, WireError> {
+        Self::connect_to(endpoint, "synthetic-credential", DEADLINES).await
+    }
+
     /// Connect and confirm the transcription configuration under one deadline.
     pub async fn connect(credential: &str) -> Result<Self, WireError> {
         Self::connect_to(Realtime::ENDPOINT, credential, DEADLINES).await
@@ -101,6 +106,24 @@ impl RealtimeSocket {
         Ok(id)
     }
 
+    /// Poll one incoming frame without taking ownership of the stream. This
+    /// read may be selected against browser I/O. The next poll drives queued
+    /// WebSocket control replies.
+    pub(crate) async fn receive(&mut self) -> Result<Option<TurnResult>, WireError> {
+        let socket = self.socket.as_mut().ok_or(WireError::Closed)?;
+        match socket
+            .next()
+            .await
+            .ok_or(WireError::Closed)?
+            .map_err(socket_error)?
+        {
+            Message::Text(text) => self.adapter.receive(text.as_bytes()),
+            Message::Ping(_) | Message::Pong(_) => Ok(None),
+            Message::Close(_) => Err(WireError::Closed),
+            _ => Err(WireError::Protocol),
+        }
+    }
+
     /// Read one final result, or return immediately if no commits are pending.
     pub async fn next_result(&mut self) -> Result<Option<TurnResult>, WireError> {
         self.check_open()?;
@@ -116,6 +139,24 @@ impl RealtimeSocket {
         .map_err(|_| WireError::Timeout)??;
         self.socket = Some(socket);
         Ok(Some(result))
+    }
+
+    /// The bridge can interrupt this wait at the capture cutoff and use the
+    /// same connection to drain turns that were already committed.
+    pub(crate) async fn next_result_selectable(&mut self) -> Result<TurnResult, WireError> {
+        let result = timeout(self.deadlines.read, async {
+            loop {
+                if let Some(result) = self.receive().await? {
+                    return Ok(result);
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(WireError::Timeout));
+        if result.is_err() {
+            self.socket = None;
+        }
+        result
     }
 
     /// Drain committed turns under one deadline. Results delivered before an
