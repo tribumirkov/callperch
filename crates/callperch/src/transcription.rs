@@ -4,7 +4,7 @@ mod realtime;
 use capture_core::audio::SampleInterval;
 use std::fmt;
 
-pub use realtime::{Realtime, WireError, WireMessage};
+pub use realtime::{Realtime, RealtimeSocket, WireError, WireMessage};
 
 /// Session-local identity assigned in client commit order, starting at zero.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

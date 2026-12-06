@@ -1,3 +1,7 @@
+mod transport;
+
+pub use transport::RealtimeSocket;
+
 use super::{TurnFailure, TurnId, TurnResult};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use capture_core::audio::SampleInterval;
@@ -23,6 +27,11 @@ const MAX_TURNS: u64 = 16_384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
+    Unauthorized,
+    Quota,
+    Timeout,
+    Closed,
+    Transport,
     NotReady,
     InvalidAudio,
     Limit,
@@ -33,6 +42,11 @@ pub enum WireError {
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Unauthorized => "transcription backend rejected credentials or access",
+            Self::Quota => "transcription backend quota or rate limit reached",
+            Self::Timeout => "transcription operation timed out",
+            Self::Closed => "transcription connection closed",
+            Self::Transport => "transcription connection failed",
             Self::NotReady => "transcription session is not ready",
             Self::InvalidAudio => "invalid transcription audio range or sample count",
             Self::Limit => "transcription resource limit reached",
