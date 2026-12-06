@@ -102,7 +102,7 @@ pub(super) async fn read<T: Validate + DeserializeOwned>(
 }
 
 pub(super) async fn write<T: Validate + Serialize>(
-    stream: &mut UnixStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     message: &RunMessage<T>,
 ) -> Result<(), ProtocolError> {
     message.validate()?;

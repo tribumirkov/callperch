@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until},
 };
 
 use crate::{
@@ -356,6 +356,14 @@ impl ControlSocket {
         Ok(response)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    /// On a launch exchange the peer must stay connected and send no more bytes.
+    pub(crate) async fn peer_activity(&self) {
+        if let Some(stream) = &self.stream {
+            peer_activity(stream).await;
+        }
+    }
+
     fn require_new(&mut self) -> Result<(), ProtocolError> {
         if !matches!(self.exchange, Exchange::New) {
             self.stream = None;
@@ -440,9 +448,11 @@ impl ControlSocket {
         if Instant::now() >= by {
             return Err(ProtocolError::TimedOut);
         }
-        let message = timeout_at(by, wire::read(&mut stream))
-            .await
-            .map_err(|_| ProtocolError::TimedOut)??;
+        let message = tokio::select! {
+            biased;
+            () = sleep_until(by) => return Err(ProtocolError::TimedOut),
+            result = wire::read(&mut stream) => result?,
+        };
         if Instant::now() >= by {
             return Err(ProtocolError::TimedOut);
         }
@@ -459,14 +469,49 @@ impl ControlSocket {
         if Instant::now() >= by {
             return Err(ProtocolError::TimedOut);
         }
-        timeout_at(by, wire::write(&mut stream, message))
-            .await
-            .map_err(|_| ProtocolError::TimedOut)??;
+        let monitor_peer = matches!(
+            self.exchange,
+            Exchange::AwaitingAck {
+                launch: true,
+                service: false,
+                ..
+            } | Exchange::Observing { service: false, .. }
+        );
+        let write = async {
+            if monitor_peer {
+                let (mut reader, mut writer) = stream.split();
+                let mut unexpected = [0];
+                tokio::select! {
+                    biased;
+                    _ = reader.read(&mut unexpected) => Err(ProtocolError::Closed),
+                    result = wire::write(&mut writer, message) => result,
+                }
+            } else {
+                wire::write(&mut stream, message).await
+            }
+        };
+        tokio::select! {
+            biased;
+            () = sleep_until(by) => return Err(ProtocolError::TimedOut),
+            result = write => result?,
+        }
         if Instant::now() >= by {
             return Err(ProtocolError::TimedOut);
         }
         self.stream = Some(stream);
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn peer_activity(stream: &UnixStream) {
+    // Readiness can be spurious. EOF, extra input, and I/O errors all end
+    // the launch exchange. This operation is cancellation safe.
+    while stream.readable().await.is_ok() {
+        match stream.try_read(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            _ => break,
+        }
     }
 }
 
