@@ -41,11 +41,23 @@ executable, = (
 )
 print(executable)
 ')
-    docker run --rm --network none --read-only --cap-drop ALL \
-        --security-opt no-new-privileges --user 65534:65534 --pids-limit 32 \
-        --tmpfs /tmp:rw,exec,nosuid,nodev,size=16m \
-        --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
-        --entrypoint /fixture \
-        debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
-        --exact browser_process::tests::synthetic_process_lifecycle --nocapture
+    for test in browser_process::tests::synthetic_process_lifecycle \
+        browser_sidecar::tests::physical::physical_sidecar_reap_reply_requires_removing_the_profile_and_process; do
+        docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 --pids-limit 32 \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=16m \
+            --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
+            --entrypoint /fixture \
+            debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            --exact "$test" --nocapture | awk '
+                /^test result: ok[.] 1 passed; 0 failed; 0 ignored;/ { ran = 1 }
+                { print }
+                END {
+                    if (!ran) {
+                        print "Expected one executed namespace fixture" > "/dev/stderr"
+                        exit 1
+                    }
+                }
+            '
+    done
 fi

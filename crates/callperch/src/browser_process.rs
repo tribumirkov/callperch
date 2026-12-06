@@ -40,6 +40,7 @@ use crate::runner::RunKey;
 const DISCOVERY_LIMIT: u64 = 256;
 const REAP_BATCH: usize = 32;
 
+#[derive(Clone)]
 pub struct ProcessConfig {
     pub executable: PathBuf,
     pub profile_root: PathBuf,
@@ -112,16 +113,25 @@ struct Run {
 
 impl ChromiumProcess {
     pub fn new(key: RunKey, config: ProcessConfig) -> Result<Self, ProcessError> {
+        Self::validate_config(&config)?;
+        Ok(Self {
+            key,
+            config,
+            state: Slot::Fresh,
+        })
+    }
+
+    pub(crate) fn validate_config(config: &ProcessConfig) -> Result<(), ProcessError> {
         if getuid().is_root() || geteuid().is_root() {
             return Err(ProcessError::Root);
         }
         if getpid() != Pid::INIT {
             return Err(ProcessError::RequiresNamespaceInit);
         }
-        Self::configured(key, config)
+        Self::validate_paths(config)
     }
 
-    fn configured(key: RunKey, config: ProcessConfig) -> Result<Self, ProcessError> {
+    fn validate_paths(config: &ProcessConfig) -> Result<(), ProcessError> {
         if !config.executable.is_absolute()
             || !config.profile_root.is_absolute()
             || config.startup_timeout.is_zero()
@@ -130,6 +140,12 @@ impl ChromiumProcess {
         {
             return Err(ProcessError::InvalidConfig);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configured(key: RunKey, config: ProcessConfig) -> Result<Self, ProcessError> {
+        Self::validate_paths(&config)?;
         Ok(Self {
             key,
             config,
