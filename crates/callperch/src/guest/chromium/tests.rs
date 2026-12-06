@@ -64,15 +64,19 @@ fn synthetic_dom_preserves_the_guest_policy_contract() {
             "mic" => (Progress::Preparing, action(Action::TurnMicrophoneOff, 2)),
             "name" => (Progress::Preparing, action(Action::SetName, 0)),
             "ready" => (Progress::Preparing, action(Action::SubmitEntry, 3)),
-            "duplicate" => (Progress::Preparing, Ok(Decision::Prejoin(None))),
-            "conflicting roots" | "overflow" | "unexpected button type" => {
-                (Progress::Preparing, Err(PageError::InvalidEvidence))
-            }
-            "identity prompt" | "sign-in origin" => (
+            "duplicate" | "hidden device" => (Progress::Preparing, Ok(Decision::Prejoin(None))),
+            "conflicting roots"
+            | "overflow"
+            | "unexpected button type"
+            | "conflicting device state" => (Progress::Preparing, Err(PageError::InvalidEvidence)),
+            "sign-in origin" => (
                 Progress::Preparing,
                 Ok(Decision::Fail(Failure::IdentityRequired)),
             ),
-            "lobby" => (Progress::EntrySubmitted, Ok(Decision::Lobby)),
+            "missing root" => (Progress::Preparing, Ok(Decision::Wait)),
+            "untrusted room cues" | "hidden toolbar control" | "toolbar disappeared" => {
+                (Progress::EntrySubmitted, Ok(Decision::Wait))
+            }
             "conflicting states" => (
                 Progress::EntrySubmitted,
                 Ok(Decision::Fail(Failure::ConflictingEvidence)),
