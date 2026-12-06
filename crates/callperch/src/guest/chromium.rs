@@ -19,7 +19,10 @@ use futures_util::StreamExt;
 use http::Uri;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
 use super::{
@@ -28,7 +31,9 @@ use super::{
 use crate::meeting_link::MeetingLink;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const DOCUMENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SCRIPT: &str = include_str!("chromium/guest.js");
+const DOCUMENT_READY: &str = "function () { return location.href !== 'about:blank' && document.body !== null && document.readyState !== 'loading'; }";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageError {
@@ -106,12 +111,14 @@ impl ChromiumGuest {
         if navigation.error_text.is_some() || navigation.is_download == Some(true) {
             return Err(PageError::NavigationFailed);
         }
+        let session = Session {
+            _connection: connection,
+            page,
+            frame: navigation.frame_id,
+        };
+        wait_for_document(|| document_ready(&session)).await?;
         Ok(Self {
-            session: Some(Session {
-                _connection: connection,
-                page,
-                frame: navigation.frame_id,
-            }),
+            session: Some(session),
             meeting,
             name,
             progress: Progress::Preparing,
@@ -134,12 +141,7 @@ impl ChromiumGuest {
     }
 
     async fn step_inner(&mut self, session: &Session) -> Result<Step, PageError> {
-        let mut world = CreateIsolatedWorldParams::new(session.frame.clone());
-        world.world_name = Some("callperch-guest".into());
-        let context = command(session.page.execute(world))
-            .await?
-            .result
-            .execution_context_id;
+        let context = isolated_world(session).await?;
         let path = self
             .meeting
             .as_str()
@@ -207,6 +209,40 @@ impl ChromiumGuest {
     }
 }
 
+async fn isolated_world(session: &Session) -> Result<ExecutionContextId, PageError> {
+    let mut world = CreateIsolatedWorldParams::new(session.frame.clone());
+    world.world_name = Some("callperch-guest".into());
+    Ok(command(session.page.execute(world))
+        .await?
+        .result
+        .execution_context_id)
+}
+
+async fn document_ready(session: &Session) -> Result<bool, PageError> {
+    let context = isolated_world(session).await?;
+    call_function(session, context, DOCUMENT_READY, [])
+        .await?
+        .as_bool()
+        .ok_or(PageError::InvalidEvidence)
+}
+
+async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
+    mut probe: impl FnMut() -> F,
+) -> Result<(), PageError> {
+    timeout(COMMAND_TIMEOUT, async {
+        loop {
+            match probe().await {
+                Ok(true) => return Ok(()),
+                // Navigation can replace the execution context while it loads.
+                Ok(false) | Err(PageError::SessionLost) => sleep(DOCUMENT_POLL_INTERVAL).await,
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .map_err(|_| PageError::Timeout)?
+}
+
 async fn command<T>(
     future: impl Future<Output = Result<T, chromiumoxide::error::CdpError>>,
 ) -> Result<T, PageError> {
@@ -228,7 +264,16 @@ async fn evaluate(
     context: ExecutionContextId,
     arguments: impl IntoIterator<Item = Value>,
 ) -> Result<Value, PageError> {
-    let mut call = CallFunctionOnParams::new(SCRIPT);
+    call_function(session, context, SCRIPT, arguments).await
+}
+
+async fn call_function(
+    session: &Session,
+    context: ExecutionContextId,
+    function: &str,
+    arguments: impl IntoIterator<Item = Value>,
+) -> Result<Value, PageError> {
+    let mut call = CallFunctionOnParams::new(function);
     call.execution_context_id = Some(context);
     call.arguments = Some(
         arguments

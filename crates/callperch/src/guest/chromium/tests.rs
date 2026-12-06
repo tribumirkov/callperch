@@ -3,6 +3,15 @@ use std::process::Command;
 use super::*;
 use crate::guest::TargetedAction;
 
+#[tokio::test]
+async fn initial_document_waits_through_loading_and_context_replacement() {
+    let mut replies = [Err(PageError::SessionLost), Ok(false), Ok(true)].into_iter();
+    wait_for_document(|| std::future::ready(replies.next().unwrap()))
+        .await
+        .unwrap();
+    assert!(replies.next().is_none());
+}
+
 #[test]
 fn private_browser_endpoint_only() {
     for endpoint in [
