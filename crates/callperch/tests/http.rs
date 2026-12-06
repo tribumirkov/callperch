@@ -832,3 +832,6 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
             .json(StatusCode::OK, expected);
     });
 }
+
+#[path = "http/runner.rs"]
+mod runner;

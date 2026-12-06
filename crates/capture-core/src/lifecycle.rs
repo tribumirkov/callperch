@@ -324,6 +324,10 @@ impl Capture {
         )
     }
 
+    pub fn awaiting_audio(&self) -> bool {
+        matches!(self.state, State::Active(_, Phase::Admitted))
+    }
+
     /// Apply a run-scoped observation. Rejected observations leave the state intact.
     pub fn observe(&mut self, id: RunId, event: RunEvent) -> Result<(), TransitionError> {
         use RunEvent::{Admitted, AudioReady, BrowserStarted, LobbyObserved};

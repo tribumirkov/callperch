@@ -70,6 +70,7 @@ pub struct Claim {
     pub metadata: Metadata,
     pub run_id: RunId,
     pub sealed_link: Vec<u8>,
+    pub policy: SchedulePolicy,
 }
 
 #[derive(Debug)]
@@ -249,10 +250,13 @@ impl Journal {
             )
             .optional()?;
         let claim = if let Some(id) = id {
-            let mut metadata = load_entry(&tx, CaptureId(id))?
+            let Stored {
+                mut metadata,
+                policy,
+                ..
+            } = load_entry(&tx, CaptureId(id))?
                 .flatten()
-                .ok_or(rusqlite::Error::InvalidQuery)?
-                .metadata;
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             let sealed_link = tx.query_row(
                 "SELECT sealed_link FROM captures WHERE id = ?1",
                 [id],
@@ -269,6 +273,7 @@ impl Journal {
                 metadata,
                 run_id,
                 sealed_link,
+                policy,
             })
         } else {
             None
