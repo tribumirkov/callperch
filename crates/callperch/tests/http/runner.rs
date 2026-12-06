@@ -75,7 +75,9 @@ impl Supervisor for Synthetic {
         driver.physical = Some(launch.key);
         driver.launches.push(launch.key);
         if driver.cancel_on_launch {
-            journal.delete(claimed.id, || UtcMillis(START)).unwrap();
+            journal
+                .delete(claimed.id, || UtcMillis(START), SchedulePolicy::default())
+                .unwrap();
         }
         Ok(LaunchStatus::Requested)
     }

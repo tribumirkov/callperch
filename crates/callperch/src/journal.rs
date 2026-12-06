@@ -13,6 +13,7 @@ use crate::{
     transcription::{BACKEND_REVISION, MODEL},
 };
 
+mod retention;
 mod transcript;
 pub use transcript::{
     CaptureObservation, CoverageGap, CoverageGapReason, Finalize, Speaker, TranscriptRead,
@@ -20,7 +21,7 @@ pub use transcript::{
 };
 pub(crate) use transcript::{MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, valid_turn_text};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +68,7 @@ pub enum DeleteOutcome {
     Cancelled,
     Revoked,
     AlreadyTerminal,
+    CapacityExhausted,
     Active(RunId),
 }
 
@@ -132,6 +134,9 @@ impl Journal {
         if version < 6 {
             tx.execute_batch(include_str!("journal/v6.sql"))?;
         }
+        if version < 7 {
+            tx.execute_batch(include_str!("journal/v7.sql"))?;
+        }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if mode != "wal" {
@@ -180,20 +185,25 @@ impl Journal {
         &mut self,
         id: CaptureId,
         clock: impl FnOnce() -> UtcMillis,
+        policy: SchedulePolicy,
     ) -> Result<DeleteOutcome, JournalError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transcript::expire_if_due(&tx, id, clock())?;
+        let now = clock();
+        transcript::expire_if_due(&tx, id, now)?;
         let outcome = match load_entry(&tx, id)? {
             None => {
-                tx.execute(
-                    "INSERT INTO captures (id, state) VALUES (?1, 'revoked')",
-                    [id.0],
-                )?;
+                if retention::insert_revoke(&tx, id, now, policy)? {
+                    DeleteOutcome::Revoked
+                } else {
+                    DeleteOutcome::CapacityExhausted
+                }
+            }
+            Some(None) => {
+                retention::renew_revoke(&tx, id, now, policy)?;
                 DeleteOutcome::Revoked
             }
-            Some(None) => DeleteOutcome::Revoked,
             Some(Some(stored)) => {
                 let mut metadata = stored.metadata;
                 let owner = metadata.capture.slot_owner();
@@ -557,7 +567,7 @@ fn book(
         [],
         |row| row.get(0),
     )?;
-    if queued >= i64::from(pending_capacity) {
+    if queued >= i64::from(pending_capacity) || retention::accepted_full(db)? {
         return Ok(BookOutcome::CapacityExhausted);
     }
     db.execute(
