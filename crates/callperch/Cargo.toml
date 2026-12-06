@@ -6,3 +6,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+capture-core = { path = "../capture-core" }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
