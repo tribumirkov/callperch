@@ -520,24 +520,27 @@ impl<S: Supervisor> Runner<S> {
         {
             return self.advance(now);
         }
-        let status = match link.as_ref() {
-            Some(link) => self.supervisor.launch(Launch {
+        let failure = match (claim.has_supported_backend, link.as_ref()) {
+            (false, _) => Some(JoinFailure::TranscriptionConfigurationUnavailable),
+            (true, Some(link)) => match self.supervisor.launch(Launch {
                 key,
                 link,
                 launch_by,
                 admit_by,
                 stop_at,
-            })?,
-            None => LaunchStatus::Rejected,
+            })? {
+                LaunchStatus::Requested => None,
+                LaunchStatus::Rejected => Some(JoinFailure::BrowserLaunchFailed),
+            },
+            (true, None) => Some(JoinFailure::BrowserLaunchFailed),
         };
         let now = clock();
         self.check_clock(now)?;
-        if status == LaunchStatus::Rejected && now.elapsed < launch_by {
-            match self.journal.observe(
-                key.capture,
-                key.run,
-                RunEvent::JoinFailed(JoinFailure::BrowserLaunchFailed),
-            ) {
+        if let Some(reason) = failure.filter(|_| now.elapsed < launch_by) {
+            match self
+                .journal
+                .observe(key.capture, key.run, RunEvent::JoinFailed(reason))
+            {
                 Ok(_) | Err(JournalError::Transition(TransitionError::InvalidPhase)) => {}
                 Err(error) => return Err(error.into()),
             }

@@ -54,6 +54,12 @@ journal recovery before scheduling work. The service uses the OpenAI Realtime
 `gpt-live-transcribe` adapter and sends incoming meeting audio to OpenAI
 during a capture.
 
+Every accepted schedule records the model and transcription configuration
+revision. Drain or cancel queued captures before replacing an incompatible
+revision. A due capture whose revision is unavailable fails with
+`transcription_configuration_unavailable` before Chromium launches. Retrying
+the same accepted request returns that capture's status.
+
 ## Private API configuration
 
 | Setting | Default or requirement |
@@ -62,6 +68,7 @@ during a capture.
 | `CALLPERCH_JOURNAL_KEY` | Required. Stable, randomly generated 32-byte key encoded as 64 hex digits. |
 | `CALLPERCH_BROWSER_SOCKET` | Required. Absolute pathname of the private Unix socket, within the OS pathname limit. |
 | `OPENAI_API_KEY` | Required. OpenAI API credential for Realtime transcription, up to 4096 printable non-space ASCII bytes. |
+| `CALLPERCH_STT_MODEL` | `gpt-live-transcribe`. This is the supported V1 value. |
 | `CALLPERCH_DB_PATH` | Required. Filesystem path to the durable SQLite journal file. |
 | `CALLPERCH_BIND` | `127.0.0.1:8080`. Use a numeric IP address and port. |
 | `CALLPERCH_PENDING_CAPACITY` | 32 pending jobs. |

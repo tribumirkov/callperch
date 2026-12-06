@@ -103,6 +103,7 @@ fn join_failures_have_distinct_reasons_and_require_reaping_even_before_launch() 
     for (failure, events) in [
         (JoinFailure::TranscriptionUnauthorized, &[][..]),
         (JoinFailure::TranscriptionQuota, &[][..]),
+        (JoinFailure::TranscriptionConfigurationUnavailable, &[][..]),
         (JoinFailure::TranscriptionPreflightTimeout, &[][..]),
         (JoinFailure::TranscriptionUnavailable, &[][..]),
         (JoinFailure::BrowserLaunchFailed, &[][..]),

@@ -39,6 +39,7 @@ pub enum BrowserStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JoinFailure {
+    TranscriptionConfigurationUnavailable,
     TranscriptionUnauthorized,
     TranscriptionQuota,
     TranscriptionPreflightTimeout,
@@ -399,6 +400,7 @@ impl Capture {
         match failure {
             JoinFailure::BrowserLaunchFailed
             | JoinFailure::BrowserLaunchTimeout
+            | JoinFailure::TranscriptionConfigurationUnavailable
             | JoinFailure::TranscriptionUnauthorized
             | JoinFailure::TranscriptionQuota
             | JoinFailure::TranscriptionPreflightTimeout

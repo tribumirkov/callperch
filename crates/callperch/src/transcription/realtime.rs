@@ -15,7 +15,7 @@ use std::{
 };
 
 const RATE: usize = 24_000;
-const MODEL: &str = "gpt-live-transcribe";
+use super::MODEL;
 const MAX_APPEND_SAMPLES: usize = RATE;
 const MAX_TURN_SAMPLES: usize = 60 * RATE;
 const MAX_EVENT_BYTES: usize = 256 * 1024;

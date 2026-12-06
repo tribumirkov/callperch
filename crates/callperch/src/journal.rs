@@ -8,7 +8,10 @@ use capture_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::meeting_link::MeetingProvider;
+use crate::{
+    meeting_link::MeetingProvider,
+    transcription::{BACKEND_REVISION, MODEL},
+};
 
 mod transcript;
 pub use transcript::{
@@ -17,7 +20,7 @@ pub use transcript::{
 };
 pub(crate) use transcript::{MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, valid_turn_text};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +75,7 @@ pub struct Claim {
     pub run_id: RunId,
     pub sealed_link: Vec<u8>,
     pub policy: SchedulePolicy,
+    pub(crate) has_supported_backend: bool,
 }
 
 #[derive(Debug)]
@@ -124,6 +128,9 @@ impl Journal {
         }
         if version < 5 {
             tx.execute_batch(include_str!("journal/v5.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("journal/v6.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -268,10 +275,11 @@ impl Journal {
             } = load_entry(&tx, CaptureId(id))?
                 .flatten()
                 .ok_or(rusqlite::Error::InvalidQuery)?;
-            let sealed_link = tx.query_row(
-                "SELECT sealed_link FROM captures WHERE id = ?1",
-                [id],
-                |row| row.get(0),
+            let (sealed_link, has_supported_backend) = tx.query_row(
+                "SELECT sealed_link, COALESCE(stt_model = ?2 AND stt_revision = ?3, 0)
+                 FROM captures WHERE id = ?1",
+                params![id, MODEL, BACKEND_REVISION],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             tx.execute("INSERT INTO active_claim (capture_id) VALUES (?1)", [id])?;
             let run_id = RunId(tx.last_insert_rowid() as u64);
@@ -285,6 +293,7 @@ impl Journal {
                 run_id,
                 sealed_link,
                 policy,
+                has_supported_backend,
             })
         } else {
             None
@@ -555,8 +564,8 @@ fn book(
         "INSERT INTO captures (
             id, state, join_at, join_by, stop_at, reserved_until, default_admission,
             max_admission, future_horizon, max_meeting, finalization, teardown,
-            meeting_digest, sealed_link, provider
-         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            meeting_digest, sealed_link, provider, stt_model, stt_revision
+         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             booking.id.0,
             schedule.join_at().0,
@@ -572,6 +581,8 @@ fn book(
             booking.meeting_digest,
             booking.sealed_link,
             booking.provider.as_str(),
+            MODEL,
+            BACKEND_REVISION,
         ],
     )?;
     Ok(BookOutcome::Accepted(Metadata {
