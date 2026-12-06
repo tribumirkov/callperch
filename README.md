@@ -32,8 +32,9 @@ and transcription supervisor.
 
 ## Developer checks
 
-Install rustup, Bash, and Python 3. Rustup selects Rust 1.100.1 with rustfmt
-and Clippy from `rust-toolchain.toml`. From the repository root, run:
+Install rustup, Bash, Python 3, and Node.js 26.10.0. The guest DOM fixture
+runs offline using Node.js. Rustup selects Rust 1.100.1 with rustfmt and Clippy
+from `rust-toolchain.toml`. From the repository root, run:
 
 ```sh
 ./scripts/check
