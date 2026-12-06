@@ -70,6 +70,19 @@ impl AudioTimeline {
         self.rate
     }
 
+    /// Advance across a known loss, including a loss at the end of a batch.
+    pub fn skip_to(&mut self, end: u64) -> Result<Option<SampleInterval>, TimelineError> {
+        if end < self.next_sample {
+            return Err(TimelineError::OutOfOrder);
+        }
+        if end > self.limit {
+            return Err(TimelineError::BeyondLimit);
+        }
+        let missing = SampleInterval::new(self.next_sample, end).ok();
+        self.next_sample = end;
+        Ok(missing)
+    }
+
     /// Accepts a chunk's source offset and sample count. Rejected chunks
     /// leave the cursor in place. A forward jump reports the skipped samples.
     pub fn push(&mut self, start: u64, count: u64) -> Result<AcceptedChunk, TimelineError> {
