@@ -20,6 +20,8 @@ jobs:
         with:
           node-version: '26.10.0'
       - run: ./scripts/check
+        env:
+          CALLPERCH_TEST_LINUX_NAMESPACE: '1'
 
   rustsec:
     name: RustSec audit

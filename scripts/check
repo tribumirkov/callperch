@@ -25,3 +25,27 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --locked --release
+
+if [[ ${CALLPERCH_TEST_LINUX_NAMESPACE:-0} == 1 ]]; then
+    # Run the same unit binary as a non-root PID 1 to exercise real reaping.
+    # Docker supplies a fresh PID and network namespace for the fixture.
+    fixture=$(cargo test --locked -p callperch --lib --no-run --message-format json | python3 -c '
+import json
+import sys
+
+executable, = (
+    artifact["executable"] for line in sys.stdin
+    if (artifact := json.loads(line)).get("reason") == "compiler-artifact"
+    and artifact.get("executable") and artifact["target"]["name"] == "callperch"
+    and artifact["target"]["kind"] == ["lib"] and artifact["profile"]["test"]
+)
+print(executable)
+')
+    docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user 65534:65534 --pids-limit 32 \
+        --tmpfs /tmp:rw,exec,nosuid,nodev,size=16m \
+        --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
+        --entrypoint /fixture \
+        debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+        --exact browser_process::tests::synthetic_process_lifecycle --nocapture
+fi
