@@ -1,14 +1,14 @@
-//! Durable scheduling and initial claim. An active claim has no release operation yet.
+//! Durable scheduling, lifecycle transitions, and browser slot fencing.
 
 use std::{path::Path, time::Duration};
 
 use capture_core::{
-    Capture, RunId,
+    Capture, CommittedText, RunEvent, RunId, Status, TransitionError,
     schedule::{Schedule, ScheduleError, SchedulePolicy, ScheduleRequest, UtcMillis},
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +66,8 @@ pub enum JournalError {
     Sqlite(rusqlite::Error),
     UnsupportedSchema(i64),
     WalUnavailable,
+    Transition(TransitionError),
+    TranscriptPayloadRequired,
 }
 
 impl From<rusqlite::Error> for JournalError {
@@ -87,7 +89,11 @@ impl Journal {
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(include_str!("journal/v1.sql"))?,
+            0 => {
+                tx.execute_batch(include_str!("journal/v1.sql"))?;
+                tx.execute_batch(include_str!("journal/v2.sql"))?;
+            }
+            1 => tx.execute_batch(include_str!("journal/v2.sql"))?,
             SCHEMA_VERSION => {}
             version => return Err(JournalError::UnsupportedSchema(version)),
         }
@@ -139,17 +145,30 @@ impl Journal {
                 DeleteOutcome::Revoked
             }
             Some(None) => DeleteOutcome::Revoked,
-            Some(Some(stored)) => match stored.metadata.capture.slot_owner() {
-                Some(run) => DeleteOutcome::Active(run),
-                None if stored.metadata.capture.status() == capture_core::Status::Scheduled => {
-                    tx.execute(
-                        "UPDATE captures SET state = 'cancelled', sealed_link = NULL WHERE id = ?1",
-                        [id.0],
-                    )?;
-                    DeleteOutcome::Cancelled
+            Some(Some(stored)) => {
+                let mut metadata = stored.metadata;
+                let owner = metadata.capture.slot_owner();
+                let previous = metadata.capture.status();
+                metadata.capture.delete();
+                match (previous, metadata.capture.status(), owner) {
+                    (_, Status::Cancelling, Some(run)) => {
+                        persist_claimed(&tx, &metadata, run)?;
+                        DeleteOutcome::Active(run)
+                    }
+                    (_, Status::Cancelled, Some(run)) => {
+                        persist_claimed(&tx, &metadata, run)?;
+                        DeleteOutcome::Cancelled
+                    }
+                    (Status::Scheduled, Status::Cancelled, None) => {
+                        tx.execute(
+                            "UPDATE captures SET state = 'cancelled', sealed_link = NULL WHERE id = ?1",
+                            [id.0],
+                        )?;
+                        DeleteOutcome::Cancelled
+                    }
+                    _ => DeleteOutcome::AlreadyTerminal,
                 }
-                None => DeleteOutcome::AlreadyTerminal,
-            },
+            }
         };
         tx.commit()?;
         Ok(outcome)
@@ -185,20 +204,22 @@ impl Journal {
             )
             .optional()?;
         let claim = if let Some(id) = id {
-            tx.execute("INSERT INTO active_claim (capture_id) VALUES (?1)", [id])?;
-            let metadata = load_entry(&tx, CaptureId(id))?
+            let mut metadata = load_entry(&tx, CaptureId(id))?
                 .flatten()
                 .ok_or(rusqlite::Error::InvalidQuery)?
                 .metadata;
-            let run_id = metadata
-                .capture
-                .slot_owner()
-                .ok_or(rusqlite::Error::InvalidQuery)?;
             let sealed_link = tx.query_row(
                 "SELECT sealed_link FROM captures WHERE id = ?1",
                 [id],
                 |row| row.get(0),
             )?;
+            tx.execute("INSERT INTO active_claim (capture_id) VALUES (?1)", [id])?;
+            let run_id = RunId(tx.last_insert_rowid() as u64);
+            metadata
+                .capture
+                .claim(run_id)
+                .map_err(JournalError::Transition)?;
+            persist_claimed(&tx, &metadata, run_id)?;
             Some(Claim {
                 metadata,
                 run_id,
@@ -210,6 +231,63 @@ impl Journal {
         tx.commit()?;
         Ok(claim)
     }
+
+    /// Finds the current durable slot owner, including a terminal run awaiting cleanup.
+    pub fn active_capture(&self) -> Result<Option<Metadata>, JournalError> {
+        Ok(load_entry_where(&self.db, "a.slot = 1", [])?
+            .flatten()
+            .map(|stored| stored.metadata))
+    }
+
+    /// Commits a run-scoped observation. BrowserReaped requires supervisor confirmation
+    /// that this run can no longer launch and its entire process tree is gone.
+    pub fn observe(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        event: RunEvent,
+    ) -> Result<Metadata, JournalError> {
+        self.update_run(id, run, |capture| {
+            capture
+                .observe(run, event)
+                .map_err(JournalError::Transition)
+        })
+    }
+
+    /// Recovers exactly the interrupted run confirmed gone by the supervisor.
+    /// The caller must fence further launches for that run before calling this.
+    /// Reopening alone keeps any existing claim fenced and leaves queued jobs intact.
+    pub fn recover_reaped(&mut self, id: CaptureId, run: RunId) -> Result<Metadata, JournalError> {
+        self.update_run(id, run, |capture| {
+            capture.recover(CommittedText::Absent);
+            capture
+                .observe(run, RunEvent::BrowserReaped)
+                .map_err(JournalError::Transition)
+        })
+    }
+
+    fn update_run(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        apply: impl FnOnce(&mut Capture) -> Result<(), JournalError>,
+    ) -> Result<Metadata, JournalError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut metadata = load_entry(&tx, id)?
+            .flatten()
+            .map(|stored| stored.metadata)
+            .filter(|metadata| metadata.capture.slot_owner() == Some(run))
+            .ok_or(JournalError::Transition(TransitionError::StaleRun))?;
+        apply(&mut metadata.capture)?;
+        if metadata.capture.result_status() == capture_core::ResultStatus::Available {
+            return Err(JournalError::TranscriptPayloadRequired);
+        }
+        persist_claimed(&tx, &metadata, run)?;
+        tx.commit()?;
+        Ok(metadata)
+    }
 }
 
 struct Stored {
@@ -220,13 +298,23 @@ struct Stored {
 
 // The outer option distinguishes an unknown ID from a retained revocation.
 fn load_entry(db: &Connection, id: CaptureId) -> rusqlite::Result<Option<Option<Stored>>> {
+    load_entry_where(db, "c.id = ?1", [id.0])
+}
+
+fn load_entry_where(
+    db: &Connection,
+    predicate: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Option<Option<Stored>>> {
     db.query_row(
-        "SELECT c.id, c.state, c.join_at, c.join_by, c.stop_at, a.run_id,
+        &format!(
+            "SELECT c.id, c.state, c.join_at, c.join_by, c.stop_at, a.run_id,
                 c.default_admission, c.max_admission, c.future_horizon, c.max_meeting,
-                c.finalization, c.teardown, c.meeting_digest
+                c.finalization, c.teardown, c.meeting_digest, c.lifecycle
          FROM captures c LEFT JOIN active_claim a ON a.capture_id = c.id
-         WHERE c.id = ?1",
-        [id.0],
+         WHERE {predicate}"
+        ),
+        params,
         |row| {
             if row.get_ref(1)?.as_str()? == "revoked" {
                 return Ok(None);
@@ -259,9 +347,18 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let mut capture = Capture::scheduled();
     match (row.get_ref(1)?.as_str()?, row.get::<_, Option<i64>>(5)?) {
-        ("queued", Some(run)) if run > 0 => capture
-            .claim(RunId(run as u64))
-            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        ("claimed", claim) => {
+            capture = Capture::decode_claimed_without_text(row.get_ref(13)?.as_str()?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let owner = capture
+                .slot_owner()
+                .map(|run| i64::try_from(run.0))
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if owner != claim {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         ("queued", None) => {}
         ("missed", None) => capture
             .miss_admission_window()
@@ -276,11 +373,29 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
     })
 }
 
+fn persist_claimed(db: &Connection, metadata: &Metadata, run: RunId) -> rusqlite::Result<()> {
+    let lifecycle = metadata
+        .capture
+        .encode_claimed_without_text()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    db.execute(
+        "UPDATE captures SET state = 'claimed', sealed_link = NULL, lifecycle = ?2 WHERE id = ?1",
+        params![metadata.id.0, lifecycle],
+    )?;
+    if metadata.capture.slot_owner().is_none() {
+        let run = i64::try_from(run.0).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        db.execute(
+            "DELETE FROM active_claim WHERE run_id = ?1 AND capture_id = ?2",
+            params![run, metadata.id.0],
+        )?;
+    }
+    Ok(())
+}
+
 fn expire_queued(db: &Connection, now: UtcMillis) -> rusqlite::Result<usize> {
     db.execute(
         "UPDATE captures SET state = 'missed', sealed_link = NULL
-         WHERE state = 'queued' AND join_by <= ?1
-             AND id NOT IN (SELECT capture_id FROM active_claim)",
+         WHERE state = 'queued' AND join_by <= ?1",
         [now.0],
     )
 }
@@ -309,7 +424,8 @@ fn book(
         Err(error) => return Ok(BookOutcome::InvalidSchedule(error)),
     };
     let overlap = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM captures WHERE state = 'queued'
+        "SELECT EXISTS (SELECT 1 FROM captures
+             WHERE (state = 'queued' OR id IN (SELECT capture_id FROM active_claim))
              AND join_at < ?1 AND ?2 < reserved_until)",
         params![reservation.end().0, reservation.start().0],
         |row| row.get::<_, bool>(0),
@@ -318,8 +434,7 @@ fn book(
         return Ok(BookOutcome::ScheduleConflict);
     }
     let queued: i64 = db.query_row(
-        "SELECT count(*) FROM captures WHERE state = 'queued'
-             AND id NOT IN (SELECT capture_id FROM active_claim)",
+        "SELECT count(*) FROM captures WHERE state = 'queued'",
         [],
         |row| row.get(0),
     )?;
