@@ -24,6 +24,7 @@ names!(browser_name, read_browser, BrowserStatus, {
     NotStarted => "not_started", Running => "running", Stopping => "stopping", Stopped => "stopped",
 });
 names!(join_name, read_join, JoinFailure, {
+    TranscriptionConfigurationUnavailable => "transcription_configuration_unavailable",
     TranscriptionUnauthorized => "transcription_unauthorized",
     TranscriptionQuota => "transcription_quota",
     TranscriptionPreflightTimeout => "transcription_preflight_timeout",

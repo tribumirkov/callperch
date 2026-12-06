@@ -37,6 +37,8 @@ pub(super) enum ReapAck {
 #[serde(remote = "JoinFailure", rename_all = "snake_case")]
 pub(super) enum GuestJoinFailure {
     #[serde(skip)]
+    TranscriptionConfigurationUnavailable,
+    #[serde(skip)]
     TranscriptionUnauthorized,
     #[serde(skip)]
     TranscriptionQuota,

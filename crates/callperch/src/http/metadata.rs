@@ -99,6 +99,9 @@ pub(super) fn timestamp(value: UtcMillis) -> Result<String, ApiError> {
 
 pub(super) fn reason_code(reason: Reason) -> &'static str {
     match reason {
+        Reason::Join(JoinFailure::TranscriptionConfigurationUnavailable) => {
+            "transcription_configuration_unavailable"
+        }
         Reason::Join(JoinFailure::TranscriptionUnauthorized) => "transcription_unauthorized",
         Reason::Join(JoinFailure::TranscriptionQuota) => "transcription_quota",
         Reason::Join(JoinFailure::TranscriptionPreflightTimeout) => {

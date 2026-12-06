@@ -826,6 +826,8 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
         let db = rusqlite::Connection::open(&f.db).unwrap();
         db.execute_batch(
             "DROP TABLE transcript_gaps;
+             ALTER TABLE captures DROP COLUMN stt_revision;
+             ALTER TABLE captures DROP COLUMN stt_model;
              ALTER TABLE captures DROP COLUMN transcript_finalized_at;
              ALTER TABLE captures DROP COLUMN capture_ended_at;
              ALTER TABLE captures DROP COLUMN capture_started_at;

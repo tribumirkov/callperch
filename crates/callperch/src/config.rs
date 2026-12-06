@@ -20,12 +20,14 @@ use crate::{
     journal::{Journal, JournalError},
     meeting_link::{MeetingLinkCodec, hex_digit},
     runner::Limits,
+    transcription::MODEL,
 };
 
 const API_TOKEN: &str = "CALLPERCH_API_TOKEN";
 const JOURNAL_KEY: &str = "CALLPERCH_JOURNAL_KEY";
 const DB_PATH: &str = "CALLPERCH_DB_PATH";
 const BIND: &str = "CALLPERCH_BIND";
+const STT_MODEL: &str = "CALLPERCH_STT_MODEL";
 const PENDING_CAPACITY: &str = "CALLPERCH_PENDING_CAPACITY";
 const CAPACITY_RETRY_AFTER_SECONDS: &str = "CALLPERCH_CAPACITY_RETRY_AFTER_SECONDS";
 const DEFAULT_ADMISSION_MS: &str = "CALLPERCH_DEFAULT_ADMISSION_MS";
@@ -92,6 +94,10 @@ impl Config {
     /// Read settings through an injected getter. A missing optional value uses its default.
     pub fn from_getter(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, ConfigError> {
         let required = |name| get(name).ok_or(ConfigError::Missing(name));
+
+        if get(STT_MODEL).is_some_and(|model| model != MODEL) {
+            return Err(ConfigError::Invalid(STT_MODEL));
+        }
 
         let token = required(API_TOKEN)?;
         let bearer = Bearer::new(token.to_str().ok_or(ConfigError::Invalid(API_TOKEN))?).map_err(
@@ -248,6 +254,7 @@ mod tests {
                 JOURNAL_KEY => Some(KEY.into()),
                 DB_PATH => Some("data/journal.sqlite".into()),
                 BIND
+                | STT_MODEL
                 | PENDING_CAPACITY
                 | CAPACITY_RETRY_AFTER_SECONDS
                 | DEFAULT_ADMISSION_MS
@@ -281,6 +288,17 @@ mod tests {
         );
         for secret in [TOKEN, KEY] {
             assert!(!format!("{config:?}").contains(secret));
+        }
+    }
+
+    #[test]
+    fn configured_transcription_model_must_match_the_supported_adapter() {
+        assert!(fixture(&[(STT_MODEL, Some(MODEL))]).is_ok());
+        for model in ["", "other-model", "gpt-live-transcribe "] {
+            assert_eq!(
+                fixture(&[(STT_MODEL, Some(model))]).unwrap_err(),
+                ConfigError::Invalid(STT_MODEL)
+            );
         }
     }
 
