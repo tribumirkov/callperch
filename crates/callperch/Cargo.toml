@@ -10,3 +10,5 @@ workspace = true
 [dependencies]
 capture-core = { path = "../capture-core" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+http = "=1.6.0"
+ring = "=0.17.14"
