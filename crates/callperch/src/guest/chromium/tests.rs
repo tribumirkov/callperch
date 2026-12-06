@@ -1,0 +1,96 @@
+use std::process::Command;
+
+use super::*;
+use crate::guest::TargetedAction;
+
+#[tokio::test]
+async fn initial_document_waits_through_loading_and_context_replacement() {
+    let mut replies = [Err(PageError::SessionLost), Ok(false), Ok(true)].into_iter();
+    wait_for_document(|| std::future::ready(replies.next().unwrap()))
+        .await
+        .unwrap();
+    assert!(replies.next().is_none());
+}
+
+#[test]
+fn private_browser_endpoint_only() {
+    for endpoint in [
+        "ws://127.0.0.1:9222/devtools/browser/mock-id",
+        "ws://10.1.2.3:9222/devtools/browser/mock-id",
+        "ws://[fd00::1]:9222/devtools/browser/mock-id",
+    ] {
+        assert_eq!(validate_endpoint(endpoint), Ok(()));
+    }
+    for endpoint in [
+        "http://127.0.0.1:9222/json/version",
+        "ws://localhost:9222/devtools/browser/mock-id",
+        "ws://8.8.8.8:9222/devtools/browser/mock-id",
+        "ws://127.0.0.1/devtools/browser/mock-id",
+        "ws://127.0.0.1:9222/devtools/page/mock-id",
+        "ws://user@127.0.0.1:9222/devtools/browser/mock-id",
+        "ws://127.0.0.1:9222/devtools/browser/mock-id?other=1",
+        "ws://127.0.0.1:9222/devtools/browser/mock-id#fragment",
+    ] {
+        assert_eq!(validate_endpoint(endpoint), Err(PageError::InvalidEndpoint));
+    }
+}
+
+#[test]
+fn synthetic_dom_preserves_the_guest_policy_contract() {
+    let output = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/guest/chromium/fixture.cjs"
+        ))
+        .output()
+        .expect("Node.js is required for the offline guest DOM fixture");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fixture: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let name = fixture["configuredName"].as_str().unwrap();
+    let mut meeting = "https://meet.google.com/abc-defg-hij".parse().unwrap();
+    for row in fixture["trace"].as_array().unwrap() {
+        let evidence = Evidence::deserialize(&row["snapshot"]).unwrap();
+        let stage = row["stage"].as_str().unwrap();
+        if stage == "browser" {
+            meeting = "https://teams.microsoft.com/meet/123".parse().unwrap();
+        }
+        let (progress, expected) = match stage {
+            "browser" => (Progress::Preparing, action(Action::ContinueInBrowser, 0)),
+            "camera" => (Progress::Preparing, action(Action::TurnCameraOff, 1)),
+            "mic" => (Progress::Preparing, action(Action::TurnMicrophoneOff, 2)),
+            "name" => (Progress::Preparing, action(Action::SetName, 0)),
+            "ready" => (Progress::Preparing, action(Action::SubmitEntry, 3)),
+            "duplicate" => (Progress::Preparing, Ok(Decision::Prejoin(None))),
+            "conflicting roots" | "overflow" | "unexpected button type" => {
+                (Progress::Preparing, Err(PageError::InvalidEvidence))
+            }
+            "identity prompt" | "sign-in origin" => (
+                Progress::Preparing,
+                Ok(Decision::Fail(Failure::IdentityRequired)),
+            ),
+            "lobby" => (Progress::EntrySubmitted, Ok(Decision::Lobby)),
+            "conflicting states" => (
+                Progress::EntrySubmitted,
+                Ok(Decision::Fail(Failure::ConflictingEvidence)),
+            ),
+            "admitted" => (Progress::EntrySubmitted, Ok(Decision::Admitted)),
+            _ => panic!("unknown fixture stage"),
+        };
+        assert_eq!(
+            evidence.decide(&meeting, name, progress),
+            expected,
+            "{stage}"
+        );
+    }
+}
+
+fn action(action: Action, node_index: usize) -> Result<Decision, PageError> {
+    Ok(Decision::Prejoin(Some(TargetedAction {
+        action,
+        node_index,
+    })))
+}

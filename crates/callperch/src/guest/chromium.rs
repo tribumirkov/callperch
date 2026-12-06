@@ -1,0 +1,403 @@
+//! Page control for one disposable guest tab on a dedicated, deployment-owned
+//! Chromium. Isolate the browser and its private, unauthenticated CDP network.
+//! Use a full endpoint from deployment. The adapter grants no permissions.
+//! Callers own phase deadlines and should drop the session on cancellation.
+//! The DOM profile is synthetic. See chromium/guest.js for verification gaps.
+
+use std::{future::Future, net::IpAddr, time::Duration};
+
+use chromiumoxide::{
+    Browser, Page,
+    cdp::browser_protocol::{
+        page::{CreateIsolatedWorldParams, FrameId, NavigateParams},
+        target::{CreateBrowserContextParams, CreateTargetParams},
+    },
+    cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams, ExecutionContextId},
+    handler::HandlerConfig,
+};
+use futures_util::StreamExt;
+use http::Uri;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
+
+use super::{
+    Action, Decision, Failure, Node, Progress, Role, Snapshot, decide, validate_navigation,
+};
+use crate::meeting_link::MeetingLink;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const DOCUMENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SCRIPT: &str = include_str!("chromium/guest.js");
+const DOCUMENT_READY: &str = "function () { return location.href !== 'about:blank' && document.body !== null && document.readyState !== 'loading'; }";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageError {
+    InvalidEndpoint,
+    Timeout,
+    SessionLost,
+    NavigationFailed,
+    InvalidEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Step {
+    pub decision: Decision,
+    /// Set only after the matching visible action was dispatched.
+    pub dispatched: Option<Action>,
+}
+
+pub struct ChromiumGuest {
+    session: Option<Session>,
+    meeting: MeetingLink,
+    name: String,
+    progress: Progress,
+    pending: Option<Action>,
+}
+
+struct Session {
+    _connection: Connection,
+    page: Page,
+    frame: FrameId,
+}
+
+struct Connection(JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl ChromiumGuest {
+    /// Connect to a full browser WebSocket URL supplied by deployment. Use a
+    /// loopback, RFC 1918 or IPv6 ULA address and an explicit port.
+    pub async fn connect(
+        endpoint: &str,
+        meeting: MeetingLink,
+        name: String,
+    ) -> Result<Self, PageError> {
+        validate_endpoint(endpoint)?;
+        let config = HandlerConfig {
+            ignore_https_errors: false,
+            ignore_invalid_messages: false,
+            viewport: None,
+            request_timeout: COMMAND_TIMEOUT,
+            ..HandlerConfig::default()
+        };
+        let (browser, mut handler) =
+            command(Browser::connect_with_config(endpoint, config)).await?;
+        let connection = Connection(tokio::spawn(
+            async move { while let Some(Ok(_)) = handler.next().await {} }
+                .with_subscriber(NoSubscriber::default()),
+        ));
+        let context = command(browser.execute(CreateBrowserContextParams {
+            dispose_on_detach: Some(true),
+            ..Default::default()
+        }))
+        .await?
+        .result
+        .browser_context_id;
+        let mut target = CreateTargetParams::new("about:blank");
+        target.browser_context_id = Some(context);
+        let page = command(browser.new_page(target)).await?;
+        let navigation = command(page.execute(NavigateParams::new(meeting.as_str())))
+            .await?
+            .result;
+        if navigation.error_text.is_some() || navigation.is_download == Some(true) {
+            return Err(PageError::NavigationFailed);
+        }
+        let session = Session {
+            _connection: connection,
+            page,
+            frame: navigation.frame_id,
+        };
+        wait_for_document(|| document_ready(&session)).await?;
+        Ok(Self {
+            session: Some(session),
+            meeting,
+            name,
+            progress: Progress::Preparing,
+            pending: None,
+        })
+    }
+
+    /// Observe once and dispatch at most one policy action. A lost session,
+    /// timeout or cancelled step closes the connection and is never retried.
+    pub async fn step(&mut self) -> Result<Step, PageError> {
+        let session = self.session.take().ok_or(PageError::SessionLost)?;
+        let step = self.step_inner(&session).await?;
+        if !matches!(
+            step.decision,
+            Decision::Fail(_) | Decision::Ended | Decision::Removed
+        ) {
+            self.session = Some(session);
+        }
+        Ok(step)
+    }
+
+    async fn step_inner(&mut self, session: &Session) -> Result<Step, PageError> {
+        let context = isolated_world(session).await?;
+        let path = self
+            .meeting
+            .as_str()
+            .split('?')
+            .next()
+            .expect("validated URL");
+        let observation = evaluate(session, context, [json!(path)]).await?;
+        let evidence: Evidence =
+            Evidence::deserialize(&observation).map_err(|_| PageError::InvalidEvidence)?;
+        let decision = evidence.decide(&self.meeting, &self.name, self.progress)?;
+        let mut step = Step {
+            decision,
+            dispatched: None,
+        };
+
+        if let Decision::Prejoin(Some(target)) = decision
+            && self.pending != Some(target.action)
+        {
+            let action = match target.action {
+                Action::ContinueInBrowser => "continue",
+                Action::SetName => "name",
+                Action::TurnCameraOff | Action::TurnMicrophoneOff => "device",
+                Action::SubmitEntry => "submit",
+            };
+            let name = (target.action == Action::SetName).then_some(self.name.as_str());
+            let result = evaluate(
+                session,
+                context,
+                [
+                    json!(path),
+                    json!(target.node_index),
+                    json!(action),
+                    json!(name),
+                    observation,
+                ],
+            )
+            .await?;
+            match result {
+                Value::Bool(true) => {
+                    self.pending = Some(target.action);
+                    step.dispatched = self.pending;
+                    if target.action == Action::SubmitEntry {
+                        self.progress = Progress::EntrySubmitted;
+                    }
+                }
+                Value::Bool(false) => step.decision = Decision::Wait,
+                Value::String(url) => {
+                    let failure = validate_navigation(&self.meeting, &url)
+                        .err()
+                        .unwrap_or(Failure::InvalidEvidence);
+                    step.decision = Decision::Fail(failure);
+                }
+                _ => return Err(PageError::InvalidEvidence),
+            }
+        } else if !matches!(
+            decision,
+            Decision::Fail(_) | Decision::Ended | Decision::Removed
+        ) {
+            evaluate(session, context, [json!(path), Value::Null]).await?;
+        }
+        if decision == Decision::Admitted {
+            self.progress = Progress::InCall;
+        }
+        Ok(step)
+    }
+}
+
+async fn isolated_world(session: &Session) -> Result<ExecutionContextId, PageError> {
+    let mut world = CreateIsolatedWorldParams::new(session.frame.clone());
+    world.world_name = Some("callperch-guest".into());
+    Ok(command(session.page.execute(world))
+        .await?
+        .result
+        .execution_context_id)
+}
+
+async fn document_ready(session: &Session) -> Result<bool, PageError> {
+    let context = isolated_world(session).await?;
+    call_function(session, context, DOCUMENT_READY, [])
+        .await?
+        .as_bool()
+        .ok_or(PageError::InvalidEvidence)
+}
+
+async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
+    mut probe: impl FnMut() -> F,
+) -> Result<(), PageError> {
+    timeout(COMMAND_TIMEOUT, async {
+        loop {
+            match probe().await {
+                Ok(true) => return Ok(()),
+                // Navigation can replace the execution context while it loads.
+                Ok(false) | Err(PageError::SessionLost) => sleep(DOCUMENT_POLL_INTERVAL).await,
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .map_err(|_| PageError::Timeout)?
+}
+
+async fn command<T>(
+    future: impl Future<Output = Result<T, chromiumoxide::error::CdpError>>,
+) -> Result<T, PageError> {
+    // The driver traces raw CDP traffic, including malformed messages.
+    timeout(
+        COMMAND_TIMEOUT,
+        future.with_subscriber(NoSubscriber::default()),
+    )
+    .await
+    .map_err(|_| PageError::Timeout)?
+    .map_err(|error| match error {
+        chromiumoxide::error::CdpError::Timeout => PageError::Timeout,
+        _ => PageError::SessionLost,
+    })
+}
+
+async fn evaluate(
+    session: &Session,
+    context: ExecutionContextId,
+    arguments: impl IntoIterator<Item = Value>,
+) -> Result<Value, PageError> {
+    call_function(session, context, SCRIPT, arguments).await
+}
+
+async fn call_function(
+    session: &Session,
+    context: ExecutionContextId,
+    function: &str,
+    arguments: impl IntoIterator<Item = Value>,
+) -> Result<Value, PageError> {
+    let mut call = CallFunctionOnParams::new(function);
+    call.execution_context_id = Some(context);
+    call.arguments = Some(
+        arguments
+            .into_iter()
+            .map(|value| CallArgument {
+                value: Some(value),
+                unserializable_value: None,
+                object_id: None,
+            })
+            .collect(),
+    );
+    call.silent = Some(true);
+    call.return_by_value = Some(true);
+    let response = command(session.page.execute(call)).await?.result;
+    if response.exception_details.is_some() {
+        return Err(PageError::InvalidEvidence);
+    }
+    response.result.value.ok_or(PageError::InvalidEvidence)
+}
+
+fn validate_endpoint(endpoint: &str) -> Result<(), PageError> {
+    let invalid = PageError::InvalidEndpoint;
+    if endpoint.len() > 512 || endpoint.contains('#') {
+        return Err(invalid);
+    }
+    let uri: Uri = endpoint.parse().map_err(|_| invalid)?;
+    let host = uri.host().ok_or(invalid)?;
+    let ip: IpAddr = host.trim_matches(['[', ']']).parse().map_err(|_| invalid)?;
+    let private = match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    };
+    let id = uri
+        .path()
+        .strip_prefix("/devtools/browser/")
+        .ok_or(invalid)?;
+    if uri.scheme_str() != Some("ws")
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || uri.port_u16().is_none_or(|port| port == 0)
+        || uri.query().is_some()
+        || !private
+        || id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Evidence {
+    url: String,
+    nodes: Option<Vec<ObservedNode>>,
+}
+
+#[derive(Deserialize)]
+struct ObservedNode {
+    role: ObservedRole,
+    label: String,
+    enabled: bool,
+    value: Option<String>,
+    checked: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ObservedRole {
+    Button,
+    Textbox,
+    Switch,
+    Status,
+    Alert,
+}
+
+impl Evidence {
+    fn decide(
+        &self,
+        meeting: &MeetingLink,
+        name: &str,
+        progress: Progress,
+    ) -> Result<Decision, PageError> {
+        if let Err(failure) = validate_navigation(meeting, &self.url) {
+            return Ok(Decision::Fail(failure));
+        }
+        let nodes: Vec<_> = self
+            .nodes
+            .as_ref()
+            .ok_or(PageError::InvalidEvidence)?
+            .iter()
+            .map(|node| Node {
+                role: match node.role {
+                    ObservedRole::Button => Role::Button,
+                    ObservedRole::Textbox => Role::Textbox,
+                    ObservedRole::Switch => Role::Switch,
+                    ObservedRole::Status => Role::Status,
+                    ObservedRole::Alert => Role::Alert,
+                },
+                label: &node.label,
+                enabled: node.enabled,
+                value: node.value.as_deref(),
+                checked: node.checked,
+            })
+            .collect();
+        let snapshot = Snapshot::new(&self.url, &nodes).map_err(|_| PageError::InvalidEvidence)?;
+        let decision = decide(meeting, name, progress, &snapshot);
+        // Unknown marked controls/messages are incomplete evidence. Preserve
+        // typed policy failures such as identity required and admission denied.
+        if !matches!(decision, Decision::Fail(_)) {
+            let cues = super::cues::profile(meeting.provider());
+            if nodes.iter().any(|node| {
+                cues.surface(node).is_none()
+                    && !cues.camera.matches(node)
+                    && !cues.microphone.matches(node)
+            }) {
+                return Ok(Decision::Fail(Failure::InvalidEvidence));
+            }
+        }
+        Ok(decision)
+    }
+}
+
+#[cfg(test)]
+mod tests;

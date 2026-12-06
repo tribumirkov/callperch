@@ -1,6 +1,7 @@
 //! Decisions for visible, English-language guest surfaces. See `guest/cues.rs`
 //! for the fixture profiles and the assumptions that need browser verification.
 
+pub mod chromium;
 mod cues;
 
 use http::Uri;
