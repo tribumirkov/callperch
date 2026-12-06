@@ -3,12 +3,17 @@
 use std::{path::Path, time::Duration};
 
 use capture_core::{
-    Capture, CommittedText, RunEvent, RunId, Status, TransitionError,
+    Capture, CommittedText, ResultStatus, RunEvent, RunId, Status, TransitionError,
     schedule::{Schedule, ScheduleError, SchedulePolicy, ScheduleRequest, UtcMillis},
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 2;
+mod transcript;
+pub use transcript::{
+    Finalize, Speaker, TranscriptRead, TranscriptSnapshot, TranscriptTurn, TurnWrite,
+};
+
+const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +73,9 @@ pub enum JournalError {
     WalUnavailable,
     Transition(TransitionError),
     TranscriptPayloadRequired,
+    InvalidTranscriptTurn,
+    TranscriptLimit,
+    TimestampOverflow,
 }
 
 impl From<rusqlite::Error> for JournalError {
@@ -88,14 +96,18 @@ impl Journal {
         db.pragma_update(None, "synchronous", "FULL")?;
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-            0 => {
-                tx.execute_batch(include_str!("journal/v1.sql"))?;
-                tx.execute_batch(include_str!("journal/v2.sql"))?;
-            }
-            1 => tx.execute_batch(include_str!("journal/v2.sql"))?,
-            SCHEMA_VERSION => {}
-            version => return Err(JournalError::UnsupportedSchema(version)),
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Err(JournalError::UnsupportedSchema(version));
+        }
+        if version < 1 {
+            tx.execute_batch(include_str!("journal/v1.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("journal/v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("journal/v3.sql"))?;
         }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -119,23 +131,28 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
         expire_queued(&tx, now)?;
+        transcript::expire_if_due(&tx, booking.id, now)?;
+        transcript::expire_if_due(&tx, booking.id, now)?;
         let outcome = book(&tx, booking, now, policy, pending_capacity)?;
         tx.commit()?;
         Ok(outcome)
     }
 
-    /// Returns committed state. Use `mark_missed` to advance overdue queued state explicitly.
+    /// Returns committed metadata. Use `status_at` for a lease-aware caller read.
+    /// Use `mark_missed` to advance overdue queued state explicitly.
     pub fn status(&self, id: CaptureId) -> Result<Option<Entry>, JournalError> {
-        Ok(load_entry(&self.db, id)?.map(|entry| match entry {
-            Some(stored) => Entry::Accepted(stored.metadata),
-            None => Entry::Revoked,
-        }))
+        status(&self.db, id)
     }
 
-    pub fn delete(&mut self, id: CaptureId) -> Result<DeleteOutcome, JournalError> {
+    pub fn delete(
+        &mut self,
+        id: CaptureId,
+        clock: impl FnOnce() -> UtcMillis,
+    ) -> Result<DeleteOutcome, JournalError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transcript::expire_if_due(&tx, id, clock())?;
         let outcome = match load_entry(&tx, id)? {
             None => {
                 tx.execute(
@@ -149,7 +166,12 @@ impl Journal {
                 let mut metadata = stored.metadata;
                 let owner = metadata.capture.slot_owner();
                 let previous = metadata.capture.status();
+                let was_available = metadata.capture.result_status() == ResultStatus::Available;
                 metadata.capture.delete();
+                transcript::remove_payload(&tx, id)?;
+                if was_available {
+                    persist_checkpoint(&tx, &metadata)?;
+                }
                 match (previous, metadata.capture.status(), owner) {
                     (_, Status::Cancelling, Some(run)) => {
                         persist_claimed(&tx, &metadata, run)?;
@@ -247,22 +269,43 @@ impl Journal {
         run: RunId,
         event: RunEvent,
     ) -> Result<Metadata, JournalError> {
-        self.update_run(id, run, |capture| {
+        self.update_run(id, run, |db, capture| {
             capture
                 .observe(run, event)
-                .map_err(JournalError::Transition)
+                .map_err(JournalError::Transition)?;
+            if matches!(
+                event,
+                RunEvent::Publish(_) | RunEvent::FinalizationTimedOut(_)
+            ) && (capture.result_status() == ResultStatus::Available
+                || transcript::committed_text(db, id)? == CommittedText::Usable)
+            {
+                return Err(JournalError::TranscriptPayloadRequired);
+            }
+            Ok(())
         })
     }
 
     /// Recovers exactly the interrupted run confirmed gone by the supervisor.
     /// The caller must fence further launches for that run before calling this.
     /// Reopening alone keeps any existing claim fenced and leaves queued jobs intact.
-    pub fn recover_reaped(&mut self, id: CaptureId, run: RunId) -> Result<Metadata, JournalError> {
-        self.update_run(id, run, |capture| {
-            capture.recover(CommittedText::Absent);
+    pub fn recover_reaped(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        clock: impl FnOnce() -> UtcMillis,
+    ) -> Result<Metadata, JournalError> {
+        self.update_run(id, run, |db, capture| {
+            let previous = capture.result_status();
+            capture.recover(transcript::committed_text(db, id)?);
             capture
                 .observe(run, RunEvent::BrowserReaped)
-                .map_err(JournalError::Transition)
+                .map_err(JournalError::Transition)?;
+            if previous != ResultStatus::Available
+                && capture.result_status() == ResultStatus::Available
+            {
+                transcript::start_lease(db, id, clock())?;
+            }
+            Ok(())
         })
     }
 
@@ -270,24 +313,35 @@ impl Journal {
         &mut self,
         id: CaptureId,
         run: RunId,
-        apply: impl FnOnce(&mut Capture) -> Result<(), JournalError>,
+        apply: impl FnOnce(&Connection, &mut Capture) -> Result<(), JournalError>,
     ) -> Result<Metadata, JournalError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut metadata = load_entry(&tx, id)?
-            .flatten()
-            .map(|stored| stored.metadata)
-            .filter(|metadata| metadata.capture.slot_owner() == Some(run))
-            .ok_or(JournalError::Transition(TransitionError::StaleRun))?;
-        apply(&mut metadata.capture)?;
-        if metadata.capture.result_status() == capture_core::ResultStatus::Available {
-            return Err(JournalError::TranscriptPayloadRequired);
+        let mut metadata = load_run(&tx, id, run)?;
+        apply(&tx, &mut metadata.capture)?;
+        if metadata.capture.result_status() == ResultStatus::None {
+            transcript::remove_payload(&tx, id)?;
         }
         persist_claimed(&tx, &metadata, run)?;
         tx.commit()?;
         Ok(metadata)
     }
+}
+
+fn status(db: &Connection, id: CaptureId) -> Result<Option<Entry>, JournalError> {
+    Ok(load_entry(db, id)?.map(|entry| match entry {
+        Some(stored) => Entry::Accepted(stored.metadata),
+        None => Entry::Revoked,
+    }))
+}
+
+fn load_run(db: &Connection, id: CaptureId, run: RunId) -> Result<Metadata, JournalError> {
+    load_entry(db, id)?
+        .flatten()
+        .map(|stored| stored.metadata)
+        .filter(|metadata| metadata.capture.slot_owner() == Some(run))
+        .ok_or(JournalError::Transition(TransitionError::StaleRun))
 }
 
 struct Stored {
@@ -310,7 +364,7 @@ fn load_entry_where(
         &format!(
             "SELECT c.id, c.state, c.join_at, c.join_by, c.stop_at, a.run_id,
                 c.default_admission, c.max_admission, c.future_horizon, c.max_meeting,
-                c.finalization, c.teardown, c.meeting_digest, c.lifecycle
+                c.finalization, c.teardown, c.meeting_digest, c.lifecycle, c.transcript_expires_at
          FROM captures c LEFT JOIN active_claim a ON a.capture_id = c.id
          WHERE {predicate}"
         ),
@@ -348,7 +402,7 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
     let mut capture = Capture::scheduled();
     match (row.get_ref(1)?.as_str()?, row.get::<_, Option<i64>>(5)?) {
         ("claimed", claim) => {
-            capture = Capture::decode_claimed_without_text(row.get_ref(13)?.as_str()?)
+            capture = Capture::decode_checkpoint(row.get_ref(13)?.as_str()?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let owner = capture
                 .slot_owner()
@@ -366,6 +420,10 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
         ("cancelled", None) => capture.delete(),
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
+    let expiry: Option<i64> = row.get(14)?;
+    if expiry.is_some() != (capture.result_status() == ResultStatus::Available) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     Ok(Metadata {
         id: CaptureId(row.get(0)?),
         schedule,
@@ -373,15 +431,20 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
     })
 }
 
-fn persist_claimed(db: &Connection, metadata: &Metadata, run: RunId) -> rusqlite::Result<()> {
+fn persist_checkpoint(db: &Connection, metadata: &Metadata) -> rusqlite::Result<()> {
     let lifecycle = metadata
         .capture
-        .encode_claimed_without_text()
+        .encode_checkpoint()
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     db.execute(
         "UPDATE captures SET state = 'claimed', sealed_link = NULL, lifecycle = ?2 WHERE id = ?1",
         params![metadata.id.0, lifecycle],
     )?;
+    Ok(())
+}
+
+fn persist_claimed(db: &Connection, metadata: &Metadata, run: RunId) -> rusqlite::Result<()> {
+    persist_checkpoint(db, metadata)?;
     if metadata.capture.slot_owner().is_none() {
         let run = i64::try_from(run.0).map_err(|_| rusqlite::Error::InvalidQuery)?;
         db.execute(

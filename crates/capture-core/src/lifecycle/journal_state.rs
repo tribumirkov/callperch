@@ -1,4 +1,4 @@
-//! Versioned persistence for lifecycle states with no transcript payload.
+//! Versioned, text-free lifecycle checkpoints.
 
 use super::*;
 
@@ -37,6 +37,91 @@ names!(empty_name, read_empty, EmptyTranscript, {
 });
 
 impl Capture {
+    /// Encodes a claimed capture, including the state of any published result.
+    pub fn encode_checkpoint(&self) -> Result<String, InvalidJournalState> {
+        let (run, phase, detail, snapshot) = match self.state {
+            State::Finished(Some(run), Outcome::Completed(snapshot)) => {
+                (run, "completed", "", snapshot)
+            }
+            State::Finished(Some(run), Outcome::Partial(reason, snapshot)) => {
+                let (phase, detail) = match reason {
+                    Reason::Interrupted(reason) => ("interrupted", interruption_name(reason)),
+                    Reason::CoverageGaps => ("coverage_gaps", ""),
+                    Reason::FinalizationTimeout => ("finalization_timeout", ""),
+                    Reason::RestartInterrupted => ("restart_interrupted", ""),
+                    _ => return Err(InvalidJournalState),
+                };
+                (run, phase, detail, snapshot)
+            }
+            _ => return self.encode_claimed_without_text(),
+        };
+        if run.id.0 == 0 {
+            return Err(InvalidJournalState);
+        }
+        let result = match snapshot {
+            Snapshot::Available => "available",
+            Snapshot::Erased => "erased",
+            Snapshot::Expired => "expired",
+        };
+        Ok(format!(
+            "2:{}:{}:{phase}:{detail}:{result}",
+            run.id.0,
+            browser_name(run.browser)
+        ))
+    }
+
+    /// Accepts legacy checkpoints and checks outcome, reason and browser state.
+    pub fn decode_checkpoint(encoded: &str) -> Result<Self, InvalidJournalState> {
+        if encoded.starts_with("1:") {
+            return Self::decode_claimed_without_text(encoded);
+        }
+        let mut fields = encoded.split(':');
+        let (Some("2"), Some(id), Some(browser), Some(phase), Some(detail), Some(result), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(InvalidJournalState);
+        };
+        let run = Run {
+            id: RunId(
+                id.parse::<std::num::NonZeroU64>()
+                    .map_err(|_| InvalidJournalState)?
+                    .get(),
+            ),
+            browser: read_browser(browser)?,
+        };
+        if !matches!(
+            run.browser,
+            BrowserStatus::Stopping | BrowserStatus::Stopped
+        ) {
+            return Err(InvalidJournalState);
+        }
+        let snapshot = match result {
+            "available" => Snapshot::Available,
+            "erased" => Snapshot::Erased,
+            "expired" => Snapshot::Expired,
+            _ => return Err(InvalidJournalState),
+        };
+        let outcome = match (phase, detail) {
+            ("completed", "") => Outcome::Completed(snapshot),
+            ("interrupted", detail) => {
+                Outcome::Partial(Reason::Interrupted(read_interruption(detail)?), snapshot)
+            }
+            ("coverage_gaps", "") => Outcome::Partial(Reason::CoverageGaps, snapshot),
+            ("finalization_timeout", "") => Outcome::Partial(Reason::FinalizationTimeout, snapshot),
+            ("restart_interrupted", "") => Outcome::Partial(Reason::RestartInterrupted, snapshot),
+            _ => return Err(InvalidJournalState),
+        };
+        Ok(Self {
+            state: State::Finished(Some(run), outcome),
+        })
+    }
+
     /// Encodes a claimed capture for a journal that cannot store transcript payloads.
     pub fn encode_claimed_without_text(&self) -> Result<String, InvalidJournalState> {
         let (run, phase, detail) = match self.state {
