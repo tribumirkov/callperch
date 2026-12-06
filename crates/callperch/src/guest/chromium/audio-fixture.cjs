@@ -42,6 +42,7 @@ function fixture(rate = 24000) {
     let audioWorklet;
     let opened = 0;
     let revoked = 0;
+    let active = false;
 
     class Context extends Events {
         constructor(options) {
@@ -64,7 +65,10 @@ function fixture(rate = 24000) {
             };
             context = this;
         }
-        async resume() { this.state = "running"; }
+        async resume() {
+            assert.equal(active, true, "resume must run before the first asynchronous yield");
+            this.state = "running";
+        }
         async close() { this.state = "closed"; }
         createMediaStreamSource(stream) {
             const [track] = stream.tracks;
@@ -131,7 +135,14 @@ function fixture(rate = 24000) {
     });
     return {
         window, sources, location,
-        control: (...args) => window.__callperchAudio("fixture-key", ...args),
+        control(...args) {
+            active = args[0] === "start";
+            try {
+                return window.__callperchAudio("fixture-key", ...args);
+            } finally {
+                active = false;
+            }
+        },
         get context() { return context; },
         get blobs() { return [opened, revoked]; },
         render(at, samples) {

@@ -3,6 +3,13 @@ use std::process::Command;
 use super::*;
 
 #[test]
+fn only_the_admitted_start_command_requests_user_activation() {
+    let audio = Audio::admitted(RemoteObjectId::new("fixture"), String::new());
+    assert_eq!(audio.command("start").user_gesture, Some(true));
+    assert_eq!(audio.command("read").user_gesture, None);
+}
+
+#[test]
 fn synthetic_graph_delivers_pcm_and_reports_buffer_and_track_loss() {
     let output = Command::new("node")
         .arg(concat!(

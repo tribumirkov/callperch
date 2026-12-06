@@ -38,20 +38,27 @@ impl Audio {
         }
     }
 
+    fn command(&self, action: &str) -> CallFunctionOnParams {
+        let mut command = CallFunctionOnParams::new(
+            "function (key, action, url, limit) { return this(key, action, url, limit); }",
+        );
+        command.object_id = Some(self.control.clone());
+        command.await_promise = Some(true);
+        // A fresh tab has no trusted click. Grant activation only while starting
+        // the admitted graph so Chromium's autoplay policy permits its resume.
+        command.user_gesture = (action == "start").then_some(true);
+        command
+    }
+
     async fn request(
         &self,
         session: &Session,
         action: &str,
         limit: Option<u64>,
     ) -> Result<Value, PageError> {
-        let mut command = CallFunctionOnParams::new(
-            "function (key, action, url, limit) { return this(key, action, url, limit); }",
-        );
-        command.object_id = Some(self.control.clone());
-        command.await_promise = Some(true);
         call(
             session,
-            command,
+            self.command(action),
             [
                 json!(session.audio_key),
                 json!(action),

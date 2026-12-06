@@ -149,12 +149,12 @@
             if (context.sampleRate !== 24000 || !context.audioWorklet) throw new Error();
             const module = createURL(new Blob([workletSource], {type: "text/javascript"}));
             try {
-                await context.audioWorklet.addModule(module);
+                // Invoke resume within the CDP action's activation, before
+                // yielding for the asynchronous worklet load.
+                await Promise.all([context.audioWorklet.addModule(module), context.resume()]);
             } finally {
                 revokeURL(module);
             }
-            if (state !== "starting") return false;
-            await context.resume();
             if (state !== "starting" || context.state !== "running" || location.href !== admittedUrl) {
                 throw new Error();
             }
