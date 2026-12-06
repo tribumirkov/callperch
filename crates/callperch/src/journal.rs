@@ -15,6 +15,7 @@ pub use transcript::{
     CaptureObservation, CoverageGap, CoverageGapReason, Finalize, Speaker, TranscriptRead,
     TranscriptSnapshot, TranscriptTimes, TranscriptTurn, TurnWrite,
 };
+pub(crate) use transcript::{MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, valid_turn_text};
 
 const SCHEMA_VERSION: i64 = 5;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
