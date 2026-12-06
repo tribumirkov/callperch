@@ -1,8 +1,10 @@
 use std::{
     fs,
+    net::SocketAddr,
     num::NonZeroU32,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use axum::{
@@ -11,7 +13,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use callperch::{
-    http::{Readiness, RouterError, SchedulingPolicy, router},
+    config::Config,
+    http::{Readiness, RouterError, SchedulingPolicy, router, serve},
     journal::{
         CaptureId, CaptureObservation, CoverageGap, CoverageGapReason, Finalize, Journal,
         JournalError, Speaker, TranscriptTurn,
@@ -23,6 +26,12 @@ use capture_core::{
     schedule::{SchedulePolicy, UtcMillis},
 };
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -835,3 +844,70 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
 
 #[path = "http/runner.rs"]
 mod runner;
+
+async fn socket_request(addr: SocketAddr, request: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn configured_listener_serves_readiness_and_authenticated_scheduling() {
+    let fixture = Fixture::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(10), async {
+                let config = Config::from_getter(|name| match name {
+                    "CALLPERCH_API_TOKEN" => Some(AUTH.strip_prefix("Bearer ").unwrap().into()),
+                    "CALLPERCH_JOURNAL_KEY" => Some("2a".repeat(32).into()),
+                    "CALLPERCH_DB_PATH" => Some(fixture.db.as_os_str().to_owned()),
+                    "CALLPERCH_BIND" => Some("127.0.0.1:0".into()),
+                    _ => None,
+                })
+                .unwrap();
+                let listener = TcpListener::bind(config.bind_addr()).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let journal = config.open_journal().unwrap();
+                let app = config.into_router(journal, initial, fixture.readiness.clone());
+                let (shutdown, signal) = oneshot::channel();
+                let server = tokio::spawn(serve(listener, app, async {
+                    let _ = signal.await;
+                }));
+
+                let ready = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                assert_eq!(
+                    socket_request(addr, ready).await,
+                    (503, json!({"status": "not_ready"}))
+                );
+                fixture.readiness.set_ready(true);
+                assert_eq!(socket_request(addr, ready).await, (200, json!({"status": "ready"})));
+
+                let body = payload(MEET).to_string();
+                let request = |auth: &str| format!(
+                    "PUT /v1/captures/{A} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                assert_eq!(socket_request(addr, &request("")).await, (401, json!({"reason": "unauthorized"})));
+                assert_eq!(
+                    socket_request(addr, &request(&format!("Authorization: {AUTH}\r\n"))).await,
+                    (202, scheduled(A, json!("google_meet")))
+                );
+
+                shutdown.send(()).unwrap();
+                server.await.unwrap().unwrap();
+                assert!(TcpStream::connect(addr).await.is_err());
+                assert!(fixture.journal().status(CaptureId(*Uuid::parse_str(A).unwrap().as_bytes())).unwrap().is_some());
+            })
+            .await
+            .expect("loopback server and graceful shutdown timed out");
+        });
+}
