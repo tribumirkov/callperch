@@ -9,11 +9,12 @@ use std::{
 };
 
 use callperch::journal::{
-    BookOutcome, Booking, CaptureId, DeleteOutcome, Entry, Journal, JournalError,
+    BookOutcome, Booking, CaptureId, DeleteOutcome, Entry, Finalize, Journal, JournalError,
+    Speaker, TranscriptRead, TranscriptTurn, TurnWrite,
 };
 use capture_core::{
     BrowserStatus, CaptureEnd, CommittedText, EmptyTranscript, FinalTranscript, JoinFailure,
-    Reason, RunEvent, RunId, Status, TransitionError,
+    Reason, ResultStatus, RunEvent, RunId, Status, TransitionError,
     schedule::{ScheduleError, SchedulePolicy, ScheduleRequest, UtcMillis},
 };
 
@@ -30,7 +31,6 @@ impl FileDb {
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
-
     fn path(&self) -> PathBuf {
         self.0.join("journal.sqlite")
     }
@@ -103,13 +103,13 @@ fn schema_reopens_and_future_version_is_rejected() {
     let schema: i64 = inspect
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 2);
-    inspect.pragma_update(None, "user_version", 3).unwrap();
+    assert_eq!(schema, 3);
+    inspect.pragma_update(None, "user_version", 4).unwrap();
     assert!(matches!(
         Journal::open(db.path()),
-        Err(JournalError::UnsupportedSchema(3))
+        Err(JournalError::UnsupportedSchema(4))
     ));
-    inspect.pragma_update(None, "user_version", 2).unwrap();
+    inspect.pragma_update(None, "user_version", 3).unwrap();
     assert_eq!(db.open().status(id(1)).unwrap(), status);
 }
 
@@ -210,11 +210,17 @@ fn delete_before_acceptance_and_after_acceptance_fences_retries() {
     let db = FileDb::new();
     let mut journal = db.open();
     assert_eq!(journal.status(id(1)).unwrap(), None);
-    assert_eq!(journal.delete(id(1)).unwrap(), DeleteOutcome::Revoked);
+    assert_eq!(
+        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        DeleteOutcome::Revoked
+    );
     drop(journal);
     let mut journal = db.open();
     assert_eq!(journal.status(id(1)).unwrap(), Some(Entry::Revoked));
-    assert_eq!(journal.delete(id(1)).unwrap(), DeleteOutcome::Revoked);
+    assert_eq!(
+        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        DeleteOutcome::Revoked
+    );
     assert_eq!(
         journal
             .book(booking(1, 10), || UtcMillis(500), POLICY, 0)
@@ -222,9 +228,12 @@ fn delete_before_acceptance_and_after_acceptance_fences_retries() {
         BookOutcome::CaptureRevoked
     );
     accept(&mut journal, 2, 10, 1);
-    assert_eq!(journal.delete(id(2)).unwrap(), DeleteOutcome::Cancelled);
     assert_eq!(
-        journal.delete(id(2)).unwrap(),
+        journal.delete(id(2), || UtcMillis(0)).unwrap(),
+        DeleteOutcome::Cancelled
+    );
+    assert_eq!(
+        journal.delete(id(2), || UtcMillis(0)).unwrap(),
         DeleteOutcome::AlreadyTerminal
     );
     let outcome = journal
@@ -347,7 +356,7 @@ fn concurrent_claims_have_one_winner_and_reopen_keeps_the_slot_fenced() {
         Some(Entry::Accepted(claim.metadata))
     );
     assert_eq!(
-        reopened.delete(id(1)).unwrap(),
+        reopened.delete(id(1), || UtcMillis(0)).unwrap(),
         DeleteOutcome::Active(RunId(1))
     );
     assert!(reopened.claim_due(|| UtcMillis(40)).unwrap().is_none());
@@ -360,7 +369,7 @@ fn concurrent_claims_have_one_winner_and_reopen_keeps_the_slot_fenced() {
         Some(Reason::AdmissionWindowMissed)
     );
     assert_eq!(
-        reopened.delete(id(1)).unwrap(),
+        reopened.delete(id(1), || UtcMillis(0)).unwrap(),
         DeleteOutcome::Active(RunId(1))
     );
 }
@@ -423,7 +432,9 @@ fn migrates_v1_claim_and_queue_without_reusing_run_ids() {
     drop(journal);
 
     let mut journal = db.open();
-    let recovered = journal.recover_reaped(id(1), RunId(17)).unwrap();
+    let recovered = journal
+        .recover_reaped(id(1), RunId(17), || UtcMillis(40))
+        .unwrap();
     assert_eq!(recovered.capture.reason(), Some(Reason::RestartInterrupted));
     let next = journal.claim_due(|| UtcMillis(40)).unwrap().unwrap();
     assert_eq!(next.run_id, RunId(18));
@@ -438,7 +449,10 @@ fn cancellation_commits_before_cleanup_and_fences_old_events_and_recovery() {
     accept(&mut journal, 1, 10, 2);
     accept(&mut journal, 2, 40, 2);
     let run = journal.claim_due(|| UtcMillis(10)).unwrap().unwrap().run_id;
-    assert_eq!(journal.delete(id(1)).unwrap(), DeleteOutcome::Active(run));
+    assert_eq!(
+        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        DeleteOutcome::Active(run)
+    );
     let mut journal = db.open();
     assert_eq!(capture(&journal, 1).status(), Status::Cancelling);
     assert_eq!(capture(&journal, 1).cleanup_required(), Some(run));
@@ -451,7 +465,9 @@ fn cancellation_commits_before_cleanup_and_fences_old_events_and_recovery() {
         Err(JournalError::Transition(TransitionError::StaleRun))
     ));
     assert!(journal.claim_due(|| UtcMillis(40)).unwrap().is_none());
-    journal.recover_reaped(id(1), run).unwrap();
+    journal
+        .recover_reaped(id(1), run, || UtcMillis(40))
+        .unwrap();
     assert_eq!(capture(&journal, 1).status(), Status::Cancelled);
     assert_eq!(
         capture(&journal, 1).browser_status(),
@@ -460,7 +476,7 @@ fn cancellation_commits_before_cleanup_and_fences_old_events_and_recovery() {
     let next = journal.claim_due(|| UtcMillis(40)).unwrap().unwrap();
     for target in [id(1), next.metadata.id] {
         assert!(matches!(
-            journal.recover_reaped(target, run),
+            journal.recover_reaped(target, run, || UtcMillis(40)),
             Err(JournalError::Transition(TransitionError::StaleRun))
         ));
     }
@@ -488,7 +504,7 @@ fn terminal_outcome_holds_reservation_until_confirmed_cleanup_and_survives_recov
         .unwrap();
     let failure = Some(Reason::Join(JoinFailure::LobbyTimeout));
     assert_eq!(
-        journal.delete(id(1)).unwrap(),
+        journal.delete(id(1), || UtcMillis(0)).unwrap(),
         DeleteOutcome::AlreadyTerminal
     );
     let mut journal = db.open();
@@ -500,7 +516,9 @@ fn terminal_outcome_holds_reservation_until_confirmed_cleanup_and_survives_recov
             .unwrap(),
         BookOutcome::ScheduleConflict,
     );
-    journal.recover_reaped(id(1), run).unwrap();
+    journal
+        .recover_reaped(id(1), run, || UtcMillis(40))
+        .unwrap();
     assert_eq!(capture(&journal, 1).reason(), failure);
     assert_eq!(
         capture(&journal, 1).browser_status(),
@@ -568,7 +586,7 @@ fn recovery_with_only_queued_jobs_leaves_them_untouched() {
     assert!(journal.active_capture().unwrap().is_none());
     assert_eq!(capture(&journal, 1).status(), Status::Scheduled);
     assert!(matches!(
-        journal.recover_reaped(id(1), RunId(1)),
+        journal.recover_reaped(id(1), RunId(1), || UtcMillis(40)),
         Err(JournalError::Transition(TransitionError::StaleRun))
     ));
     assert!(journal.claim_due(|| UtcMillis(10)).unwrap().is_some());
@@ -593,11 +611,14 @@ fn restart_interrupts_capture_only_after_run_specific_confirmation() {
     let mut journal = db.open();
     assert_eq!(capture(&journal, 1).status(), Status::Capturing);
     assert!(matches!(
-        journal.recover_reaped(id(1), RunId(run.0 + 1)),
+        journal.recover_reaped(id(1), RunId(run.0 + 1), || UtcMillis(40)),
         Err(JournalError::Transition(TransitionError::StaleRun))
     ));
     assert!(journal.claim_due(|| UtcMillis(40)).unwrap().is_none());
-    let recovered = journal.recover_reaped(id(1), run).unwrap().capture;
+    let recovered = journal
+        .recover_reaped(id(1), run, || UtcMillis(40))
+        .unwrap()
+        .capture;
     assert_eq!(recovered.reason(), Some(Reason::RestartInterrupted));
     assert_eq!(recovered.browser_status(), BrowserStatus::Stopped);
     assert_eq!(capture(&db.open(), 1), recovered);
@@ -625,4 +646,399 @@ fn malformed_lifecycle_and_mismatched_slot_owner_fail_closed() {
         assert!(journal.status(id(1)).is_err());
         assert!(journal.claim_due(|| UtcMillis(11)).unwrap().is_none());
     }
+}
+
+const PUBLISH: Finalize = Finalize::Publish {
+    coverage_gaps: false,
+    empty_reason: EmptyTranscript::SilentCall,
+};
+
+fn start_capture(journal: &mut Journal) -> RunId {
+    accept(journal, 1, 10, 2);
+    let run = journal.claim_due(|| UtcMillis(10)).unwrap().unwrap().run_id;
+    for event in [
+        RunEvent::BrowserStarted,
+        RunEvent::Admitted,
+        RunEvent::AudioReady,
+    ] {
+        journal.observe(id(1), run, event).unwrap();
+    }
+    run
+}
+
+fn end_capture(journal: &mut Journal, run: RunId) {
+    journal
+        .observe(id(1), run, RunEvent::CaptureEnded(CaptureEnd::MeetingEnded))
+        .unwrap();
+}
+
+fn turn(turn_id: i64, start_ms: i64, end_ms: i64) -> TranscriptTurn {
+    TranscriptTurn {
+        turn_id,
+        start_ms,
+        end_ms,
+        text: "Repeat this".into(),
+        speaker: None,
+    }
+}
+
+fn stored_turns(db: &FileDb) -> i64 {
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row("SELECT count(*) FROM transcript_turns", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn turns_are_immutable_run_scoped_and_sorted_without_deduping_text() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let run = start_capture(&mut journal);
+    let mut first = turn(7, 0, 4);
+    let mut second = turn(8, 0, 4);
+    for (row, speaker_id) in [
+        (&mut first, "participant-1"),
+        (&mut second, "participant-2"),
+    ] {
+        row.speaker = Some(Speaker {
+            id: speaker_id.into(),
+            display_name: Some("Same Name".into()),
+        });
+    }
+    let nameless = TranscriptTurn {
+        speaker: Some(Speaker {
+            id: "participant-3".into(),
+            display_name: None,
+        }),
+        ..turn(9, 0, 3)
+    };
+
+    assert!(matches!(
+        journal.write_turn(id(1), RunId(run.0 + 1), &first),
+        Err(JournalError::Transition(TransitionError::StaleRun))
+    ));
+    for row in [&turn(1, 4, 6), &second, &nameless, &first] {
+        assert_eq!(
+            journal.write_turn(id(1), run, row).unwrap(),
+            TurnWrite::Inserted
+        );
+    }
+    journal = db.open();
+    assert_eq!(
+        journal.write_turn(id(1), run, &first).unwrap(),
+        TurnWrite::Existing
+    );
+    assert_eq!(
+        journal.write_turn(id(1), run, &turn(7, 0, 4)).unwrap(),
+        TurnWrite::Conflict
+    );
+    assert_eq!(
+        journal.read_transcript(id(1), || UtcMillis(14)).unwrap(),
+        TranscriptRead::Pending
+    );
+
+    end_capture(&mut journal, run);
+    let tail = turn(10, 6, 12);
+    assert_eq!(
+        journal.write_turn(id(1), run, &tail).unwrap(),
+        TurnWrite::Inserted
+    );
+    let published = journal
+        .finalize(id(1), run, PUBLISH, || UtcMillis(25))
+        .unwrap();
+    assert_eq!(published.capture.status(), Status::Completed);
+    assert_eq!(published.capture.slot_owner(), Some(run));
+    assert!(matches!(
+        journal.write_turn(id(1), run, &turn(11, 12, 14)),
+        Err(JournalError::Transition(TransitionError::InvalidPhase))
+    ));
+    let TranscriptRead::Available(snapshot) =
+        journal.read_transcript(id(1), || UtcMillis(25)).unwrap()
+    else {
+        panic!("missing snapshot");
+    };
+    assert_eq!(
+        snapshot.turns(),
+        &[nameless, first, second, turn(1, 4, 6), tail]
+    );
+    journal
+        .observe(id(1), run, RunEvent::BrowserReaped)
+        .unwrap();
+    assert!(journal.active_capture().unwrap().is_none());
+    assert_eq!(
+        db.open().read_transcript(id(1), || UtcMillis(26)).unwrap(),
+        TranscriptRead::Available(snapshot)
+    );
+}
+
+#[test]
+fn delete_and_publication_follow_commit_order() {
+    for delete_first in [true, false] {
+        let db = FileDb::new();
+        let mut writer = db.open();
+        let run = start_capture(&mut writer);
+        writer.write_turn(id(1), run, &turn(7, 0, 4)).unwrap();
+        end_capture(&mut writer, run);
+        let mut deleter = db.open();
+
+        if delete_first {
+            assert_eq!(
+                deleter.delete(id(1), || UtcMillis(25)).unwrap(),
+                DeleteOutcome::Active(run)
+            );
+            assert!(matches!(
+                writer.finalize(id(1), run, PUBLISH, || UtcMillis(25)),
+                Err(JournalError::Transition(TransitionError::InvalidPhase))
+            ));
+            assert!(matches!(
+                writer.write_turn(id(1), run, &turn(7, 0, 4)),
+                Err(JournalError::Transition(TransitionError::InvalidPhase))
+            ));
+        } else {
+            writer
+                .finalize(id(1), run, PUBLISH, || UtcMillis(25))
+                .unwrap();
+            assert_eq!(
+                deleter.delete(id(1), || UtcMillis(25)).unwrap(),
+                DeleteOutcome::AlreadyTerminal
+            );
+        }
+        assert_eq!(stored_turns(&db), 0);
+        let recovered = writer.recover_reaped(id(1), run, || UtcMillis(26)).unwrap();
+        let result = db.open().read_transcript(id(1), || UtcMillis(27)).unwrap();
+        if delete_first {
+            assert_eq!(recovered.capture.status(), Status::Cancelled);
+            assert_eq!(result, TranscriptRead::Unavailable);
+        } else {
+            assert_eq!(recovered.capture.status(), Status::Completed);
+            assert_eq!(result, TranscriptRead::Erased);
+        }
+    }
+}
+
+#[test]
+fn restart_publishes_committed_text_only_after_matching_reap_and_keeps_published_lease() {
+    for already_published in [true, false] {
+        let db = FileDb::new();
+        let mut journal = db.open();
+        let run = start_capture(&mut journal);
+        let row = turn(1, 0, 3);
+        journal.write_turn(id(1), run, &row).unwrap();
+        if already_published {
+            end_capture(&mut journal, run);
+            journal
+                .finalize(id(1), run, Finalize::TimedOut, || UtcMillis(25))
+                .unwrap();
+        }
+        drop(journal);
+
+        let mut journal = db.open();
+        assert_eq!(
+            journal
+                .active_capture()
+                .unwrap()
+                .unwrap()
+                .capture
+                .slot_owner(),
+            Some(run)
+        );
+        assert!(matches!(
+            journal.recover_reaped(id(1), RunId(run.0 + 1), || UtcMillis(29)),
+            Err(JournalError::Transition(TransitionError::StaleRun))
+        ));
+        if !already_published {
+            assert_eq!(
+                journal.read_transcript(id(1), || UtcMillis(29)).unwrap(),
+                TranscriptRead::Pending
+            );
+        }
+        let recovered = journal
+            .recover_reaped(id(1), run, || UtcMillis(30))
+            .unwrap();
+        assert_eq!(recovered.capture.status(), Status::Partial);
+        assert!(journal.active_capture().unwrap().is_none());
+        let TranscriptRead::Available(snapshot) =
+            db.open().read_transcript(id(1), || UtcMillis(31)).unwrap()
+        else {
+            panic!("missing recovered snapshot");
+        };
+        assert_eq!(snapshot.turns(), &[row]);
+        let (reason, published_at) = if already_published {
+            (Reason::FinalizationTimeout, 25)
+        } else {
+            (Reason::RestartInterrupted, 30)
+        };
+        assert_eq!(snapshot.reason(), Some(reason));
+        assert_eq!(snapshot.expires_at(), UtcMillis(published_at + 86_400_000));
+    }
+}
+
+#[test]
+fn expiry_is_exact_and_persists_across_reopen_even_if_clock_moves_back() {
+    for expiry_path in ["read", "status", "sweep"] {
+        let db = FileDb::new();
+        let mut journal = db.open();
+        let run = start_capture(&mut journal);
+        journal.write_turn(id(1), run, &turn(1, 0, 2)).unwrap();
+        end_capture(&mut journal, run);
+        journal
+            .finalize(id(1), run, PUBLISH, || UtcMillis(30))
+            .unwrap();
+        drop(journal);
+        let mut journal = db.open();
+        let before = UtcMillis(86_400_029);
+        let deadline = UtcMillis(86_400_030);
+        assert_eq!(journal.sweep_expired(|| before).unwrap(), 0);
+        assert!(matches!(
+            journal.read_transcript(id(1), || before).unwrap(),
+            TranscriptRead::Available(_)
+        ));
+        match expiry_path {
+            "sweep" => assert_eq!(journal.sweep_expired(|| deadline).unwrap(), 1),
+            "status" => {
+                let Some(Entry::Accepted(metadata)) =
+                    journal.status_at(id(1), || deadline).unwrap()
+                else {
+                    panic!("missing accepted capture");
+                };
+                assert_eq!(metadata.capture.result_status(), ResultStatus::Expired);
+            }
+            _ => {}
+        }
+        assert_eq!(
+            journal.read_transcript(id(1), || deadline).unwrap(),
+            TranscriptRead::Expired
+        );
+        assert_eq!(stored_turns(&db), 0);
+        assert_eq!(journal.sweep_expired(|| deadline).unwrap(), 0);
+        let mut journal = db.open();
+        assert_eq!(
+            journal.read_transcript(id(1), || before).unwrap(),
+            TranscriptRead::Expired
+        );
+        let expired = journal
+            .recover_reaped(id(1), run, || deadline)
+            .unwrap()
+            .capture;
+        assert_eq!(expired.result_status(), ResultStatus::Expired);
+        assert_eq!(expired.status(), Status::Completed);
+    }
+}
+
+#[test]
+fn retries_and_deletes_at_the_deadline_keep_an_expired_result() {
+    for retry_first in [true, false] {
+        let db = FileDb::new();
+        let mut journal = db.open();
+        let run = start_capture(&mut journal);
+        journal.write_turn(id(1), run, &turn(1, 0, 2)).unwrap();
+        end_capture(&mut journal, run);
+        journal
+            .finalize(id(1), run, PUBLISH, || UtcMillis(25))
+            .unwrap();
+        let deadline = || UtcMillis(86_400_025);
+        if retry_first {
+            let BookOutcome::Existing(retry) =
+                journal.book(booking(1, 10), deadline, POLICY, 0).unwrap()
+            else {
+                panic!("a matching retry must return current status");
+            };
+            assert_eq!(retry.capture.result_status(), ResultStatus::Expired);
+        }
+        assert_eq!(
+            journal.delete(id(1), deadline).unwrap(),
+            DeleteOutcome::AlreadyTerminal
+        );
+        assert_eq!(capture(&journal, 1).result_status(), ResultStatus::Expired);
+        assert_eq!(stored_turns(&db), 0);
+    }
+}
+
+#[test]
+fn invalid_turns_and_deadline_overflow_leave_committed_state_intact() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let run = start_capture(&mut journal);
+    let row = turn(1, 0, 2);
+    for invalid in [
+        turn(-1, 0, 1),
+        turn(1, -1, 1),
+        turn(1, 1, 1),
+        turn(1, 2, 21),
+        TranscriptTurn {
+            text: " \u{2003}".into(),
+            ..row.clone()
+        },
+        TranscriptTurn {
+            text: "é".repeat(4_097),
+            ..row.clone()
+        },
+        TranscriptTurn {
+            speaker: Some(Speaker {
+                id: "valid".into(),
+                display_name: Some("invalid\nname".into()),
+            }),
+            ..row.clone()
+        },
+    ] {
+        assert!(matches!(
+            journal.write_turn(id(1), run, &invalid),
+            Err(JournalError::InvalidTranscriptTurn)
+        ));
+    }
+    assert_eq!(stored_turns(&db), 0);
+    journal.write_turn(id(1), run, &row).unwrap();
+    end_capture(&mut journal, run);
+    assert!(matches!(
+        journal.finalize(id(1), run, PUBLISH, || UtcMillis(i64::MAX)),
+        Err(JournalError::TimestampOverflow)
+    ));
+    assert_eq!(stored_turns(&db), 1);
+    assert_eq!(capture(&journal, 1).status(), Status::Finalizing);
+    journal
+        .finalize(id(1), run, PUBLISH, || UtcMillis(30))
+        .unwrap();
+}
+
+#[test]
+fn v2_checkpoint_migrates_without_fabricating_a_snapshot() {
+    let db = FileDb::new();
+    let old = rusqlite::Connection::open(db.path()).unwrap();
+    old.execute_batch(include_str!("../src/journal/v1.sql"))
+        .unwrap();
+    old.execute_batch(include_str!("../src/journal/v2.sql"))
+        .unwrap();
+    old.execute(
+        "INSERT INTO captures (id, state, join_at, join_by, stop_at, reserved_until,
+            default_admission, max_admission, future_horizon, max_meeting, finalization,
+            teardown, meeting_digest, lifecycle)
+         VALUES (?1, 'claimed', 10, 15, 30, 40, 5, 10, 1000, 100, 10, 3, ?2,
+                 '1:11:running:capturing:')",
+        rusqlite::params![id(1).0, [1_u8; 32]],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO active_claim (run_id, capture_id) VALUES (11, ?1)",
+        [id(1).0],
+    )
+    .unwrap();
+    drop(old);
+
+    let mut journal = db.open();
+    assert_eq!(capture(&journal, 1).status(), Status::Capturing);
+    assert_eq!(
+        journal.read_transcript(id(1), || UtcMillis(20)).unwrap(),
+        TranscriptRead::Pending
+    );
+    let recovered = journal
+        .recover_reaped(id(1), RunId(11), || UtcMillis(21))
+        .unwrap();
+    assert_eq!(recovered.capture.status(), Status::Failed);
+    assert_eq!(recovered.capture.reason(), Some(Reason::RestartInterrupted));
+    assert_eq!(
+        journal.read_transcript(id(1), || UtcMillis(21)).unwrap(),
+        TranscriptRead::Unavailable
+    );
 }
