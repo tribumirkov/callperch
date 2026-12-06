@@ -24,6 +24,10 @@ names!(browser_name, read_browser, BrowserStatus, {
     NotStarted => "not_started", Running => "running", Stopping => "stopping", Stopped => "stopped",
 });
 names!(join_name, read_join, JoinFailure, {
+    TranscriptionUnauthorized => "transcription_unauthorized",
+    TranscriptionQuota => "transcription_quota",
+    TranscriptionPreflightTimeout => "transcription_preflight_timeout",
+    TranscriptionUnavailable => "transcription_unavailable",
     BrowserLaunchFailed => "launch_failed", BrowserLaunchTimeout => "launch_timeout",
     AdmissionDenied => "denied", PolicyBlocked => "blocked", IdentityChallenge => "challenge",
     AdmissionTimeout => "admission_timeout", LobbyTimeout => "lobby_timeout",

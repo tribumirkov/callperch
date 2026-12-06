@@ -135,6 +135,58 @@ impl CaptureTranscription {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn receive(
+        &mut self,
+        mut emit: impl FnMut(Observation),
+    ) -> Result<(), BridgeError> {
+        self.check_active()?;
+        let result = match self.socket_mut().receive().await {
+            Ok(Some(result)) => self.accept(result, &mut emit),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            self.fail(error, &mut emit);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn seal(
+        &mut self,
+        mut emit: impl FnMut(Observation),
+    ) -> Result<(), BridgeError> {
+        self.check_active()?;
+        if let Err(error) = self.commit(&mut emit).await {
+            self.fail(error, &mut emit);
+        }
+        self.check_active()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn interrupted_input(&mut self, end: u64, mut emit: impl FnMut(Observation)) {
+        if let Ok(interval) = SampleInterval::new(self.cursor, end) {
+            self.gap(interval, CoverageGapReason::AudioDropped, &mut emit);
+        }
+    }
+
+    pub(crate) fn finish_observation(&self) -> Observation {
+        Observation::TranscriptFinished {
+            coverage_gaps: self.coverage_gaps,
+            empty_reason: if self.saw_audio {
+                EmptyTranscript::NoUsableText
+            } else {
+                EmptyTranscript::NoIncomingAudio
+            },
+        }
+    }
+
     /// After the runner has received End, commit the exact remaining samples
     /// and drain finals. Emit TranscriptFinished once, even on backend failure.
     pub async fn finish(mut self, mut emit: impl FnMut(Observation)) -> Result<(), BridgeError> {
@@ -143,14 +195,7 @@ impl CaptureTranscription {
         {
             self.fail(error, &mut emit);
         }
-        emit(Observation::TranscriptFinished {
-            coverage_gaps: self.coverage_gaps,
-            empty_reason: if self.saw_audio {
-                EmptyTranscript::NoUsableText
-            } else {
-                EmptyTranscript::NoIncomingAudio
-            },
-        });
+        emit(self.finish_observation());
         self.check_active()
     }
 
@@ -214,11 +259,7 @@ impl CaptureTranscription {
             return Ok(());
         };
         while self.pending.len() == PENDING_LIMIT {
-            let result = self
-                .socket_mut()
-                .next_result()
-                .await?
-                .ok_or(WireError::Protocol)?;
+            let result = self.socket_mut().next_result_selectable().await?;
             self.accept(result, emit)?;
         }
         let id = self.socket_mut().commit(interval).await?;
@@ -324,7 +365,7 @@ impl CaptureTranscription {
         }
     }
 
-    fn fail(&mut self, error: BridgeError, emit: &mut impl FnMut(Observation)) {
+    pub(crate) fn fail(&mut self, error: BridgeError, emit: &mut impl FnMut(Observation)) {
         self.failure = Some(error);
         self.socket = None;
         while let Some(turn) = self.pending.pop_front() {

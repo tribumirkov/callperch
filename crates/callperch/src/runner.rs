@@ -63,6 +63,13 @@ pub struct SupervisorError;
 /// and also fences a launch request that is delayed or has an uncertain outcome.
 pub trait Supervisor {
     fn launch(&mut self, launch: Launch<'_>) -> Result<LaunchStatus, SupervisorError>;
+    /// Stop service-side work promptly, independently of physical cleanup.
+    fn cancel(&mut self, _key: RunKey) {}
+
+    fn launch_timeout(&self, _key: RunKey) -> JoinFailure {
+        JoinFailure::BrowserLaunchTimeout
+    }
+
     fn reap(&mut self, key: RunKey, deadline: Duration) -> Result<ReapStatus, SupervisorError>;
 }
 
@@ -204,7 +211,7 @@ impl Active {
         let join_failure = match state.status() {
             Status::Joining if state.awaiting_audio() => None,
             Status::Joining if state.browser_status() == BrowserStatus::NotStarted => {
-                (elapsed >= self.launch_by).then_some(JoinFailure::BrowserLaunchTimeout)
+                (elapsed >= self.launch_by).then(|| supervisor.launch_timeout(self.key))
             }
             Status::Joining if elapsed >= self.admit_by => Some(JoinFailure::AdmissionTimeout),
             Status::WaitingForAdmission if elapsed >= self.admit_by => {
@@ -232,6 +239,12 @@ impl Active {
             metadata = journal.finalize(capture, run, Finalize::TimedOut, || self.utc_at(now))?;
         }
 
+        if !matches!(
+            metadata.capture.status(),
+            Status::Joining | Status::WaitingForAdmission | Status::Capturing | Status::Finalizing
+        ) {
+            supervisor.cancel(self.key);
+        }
         self.record_cleanup(&metadata, elapsed);
         if let Some(by) = self
             .reap_by
@@ -377,9 +390,12 @@ impl<S: Supervisor> Runner<S> {
     fn shutdown_inner(&mut self, now: Now, deadline: Duration) -> Result<Poll, RunnerError> {
         self.check_clock(now)?;
         let Some(key) = self.durable_run()? else {
-            self.active = None;
+            if let Some(active) = self.active.take() {
+                self.supervisor.cancel(active.key);
+            }
             return Ok(Poll::Idle);
         };
+        self.supervisor.cancel(key);
         let by = self
             .startup_cleanup
             .map_or(deadline, |(_, by)| deadline.min(by));
@@ -611,6 +627,7 @@ impl<S: Supervisor> Runner<S> {
             .key;
         let metadata = self.load_capture(key)?;
         if released(&metadata) {
+            self.supervisor.cancel(key);
             self.active = None;
             return Ok(Poll::Idle);
         }
@@ -640,6 +657,7 @@ impl<S: Supervisor> Runner<S> {
             other => other?,
         };
         if result == Poll::Idle {
+            self.supervisor.cancel(key);
             self.active = None;
         }
         Ok(result)
