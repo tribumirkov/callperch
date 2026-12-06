@@ -5,9 +5,9 @@ use capture_core::{CaptureEnd, EmptyTranscript, FinalTranscript, Reason, ResultS
 use super::*;
 
 const LEASE_MS: i64 = 24 * 60 * 60 * 1_000;
-const MAX_GAPS: i64 = 4_096;
-const MAX_TURNS: i64 = 4_096;
-const MAX_TEXT_BYTES: usize = 8_192;
+pub(crate) const MAX_GAPS: i64 = 4_096;
+pub(crate) const MAX_TURNS: i64 = 4_096;
+pub(crate) const MAX_TEXT_BYTES: usize = 8_192;
 const MAX_SPEAKER_BYTES: usize = 256;
 const SWEEP_BATCH: i64 = 64;
 
@@ -42,7 +42,7 @@ impl TranscriptTurn {
             && self.start_ms >= 0
             && self.start_ms < self.end_ms
             && self.end_ms <= duration_ms
-            && clean(&self.text, MAX_TEXT_BYTES, |c| c == '\0')
+            && valid_turn_text(&self.text)
             && self.speaker.as_ref().is_none_or(|speaker| {
                 clean(&speaker.id, MAX_SPEAKER_BYTES, char::is_control)
                     && speaker
@@ -51,6 +51,10 @@ impl TranscriptTurn {
                         .is_none_or(|name| clean(name, MAX_SPEAKER_BYTES, char::is_control))
             })
     }
+}
+
+pub(crate) fn valid_turn_text(text: &str) -> bool {
+    clean(text, MAX_TEXT_BYTES, |c| c == '\0')
 }
 
 fn clean(value: &str, max_bytes: usize, invalid: impl FnMut(char) -> bool) -> bool {

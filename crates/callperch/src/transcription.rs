@@ -1,9 +1,11 @@
 //! Final-only transcription results and the OpenAI Realtime wire adapter.
+mod bridge;
 mod realtime;
 
 use capture_core::audio::SampleInterval;
 use std::fmt;
 
+pub use bridge::{BridgeError, CaptureTranscription};
 pub use realtime::{Realtime, RealtimeSocket, WireError, WireMessage};
 
 /// Session-local identity assigned in client commit order, starting at zero.
