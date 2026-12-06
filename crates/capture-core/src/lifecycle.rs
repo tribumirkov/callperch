@@ -464,5 +464,8 @@ impl Capture {
     }
 }
 
+mod journal_state;
+pub use journal_state::InvalidJournalState;
+
 #[cfg(test)]
 mod tests;
