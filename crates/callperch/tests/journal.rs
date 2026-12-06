@@ -62,6 +62,7 @@ fn id(n: u8) -> CaptureId {
 
 fn booking(n: u8, join_at: i64) -> Booking<'static> {
     Booking {
+        provider: callperch::meeting_link::MeetingProvider::GoogleMeet,
         id: id(n),
         schedule: ScheduleRequest {
             join_at: UtcMillis(join_at),
@@ -103,13 +104,13 @@ fn schema_reopens_and_future_version_is_rejected() {
     let schema: i64 = inspect
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 3);
-    inspect.pragma_update(None, "user_version", 4).unwrap();
+    assert_eq!(schema, 4);
+    inspect.pragma_update(None, "user_version", 5).unwrap();
     assert!(matches!(
         Journal::open(db.path()),
-        Err(JournalError::UnsupportedSchema(4))
+        Err(JournalError::UnsupportedSchema(5))
     ));
-    inspect.pragma_update(None, "user_version", 3).unwrap();
+    inspect.pragma_update(None, "user_version", 4).unwrap();
     assert_eq!(db.open().status(id(1)).unwrap(), status);
 }
 
@@ -1060,6 +1061,7 @@ fn protected_link_survives_reopen_and_fences_changed_retries() {
         journal
             .book(
                 Booking {
+                    provider: link.provider(),
                     meeting_digest: codec.digest(capture, &link),
                     sealed_link: sealed.as_bytes(),
                     ..booking(1, 10)
@@ -1090,6 +1092,7 @@ fn protected_link_survives_reopen_and_fences_changed_retries() {
         let outcome = journal
             .book(
                 Booking {
+                    provider: retry.provider(),
                     meeting_digest: codec.digest(capture, &retry),
                     sealed_link: resealed.as_bytes(),
                     ..booking(1, 10)

@@ -8,18 +8,21 @@ use capture_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::meeting_link::MeetingProvider;
+
 mod transcript;
 pub use transcript::{
     Finalize, Speaker, TranscriptRead, TranscriptSnapshot, TranscriptTurn, TurnWrite,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaptureId(pub [u8; 16]);
 
 pub struct Booking<'a> {
+    pub provider: MeetingProvider,
     pub id: CaptureId,
     pub schedule: ScheduleRequest,
     /// Keyed digest of the normalized meeting identity, supplied by the caller.
@@ -30,6 +33,8 @@ pub struct Booking<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Metadata {
+    /// Historical v1–v3 schedules may have no recorded provider.
+    pub provider: Option<MeetingProvider>,
     pub id: CaptureId,
     pub schedule: Schedule,
     pub capture: Capture,
@@ -109,12 +114,25 @@ impl Journal {
         if version < 3 {
             tx.execute_batch(include_str!("journal/v3.sql"))?;
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("journal/v4.sql"))?;
+        }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if mode != "wal" {
             return Err(JournalError::WalUnavailable);
         }
         Ok(Self { db })
+    }
+
+    pub(crate) fn check_writable(&mut self) -> Result<(), JournalError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Force SQLite to check write access without changing capture state.
+        tx.execute("UPDATE captures SET state = state WHERE 0", [])?;
+        tx.rollback()?;
+        Ok(())
     }
 
     /// Samples the clock after claiming the write lock and retires expired
@@ -131,7 +149,6 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
         expire_queued(&tx, now)?;
-        transcript::expire_if_due(&tx, booking.id, now)?;
         transcript::expire_if_due(&tx, booking.id, now)?;
         let outcome = book(&tx, booking, now, policy, pending_capacity)?;
         tx.commit()?;
@@ -364,7 +381,8 @@ fn load_entry_where(
         &format!(
             "SELECT c.id, c.state, c.join_at, c.join_by, c.stop_at, a.run_id,
                 c.default_admission, c.max_admission, c.future_horizon, c.max_meeting,
-                c.finalization, c.teardown, c.meeting_digest, c.lifecycle, c.transcript_expires_at
+                c.finalization, c.teardown, c.meeting_digest, c.lifecycle, c.transcript_expires_at,
+                c.provider
          FROM captures c LEFT JOIN active_claim a ON a.capture_id = c.id
          WHERE {predicate}"
         ),
@@ -424,7 +442,14 @@ fn read_metadata(row: &Row<'_>, policy: SchedulePolicy) -> rusqlite::Result<Meta
     if expiry.is_some() != (capture.result_status() == ResultStatus::Available) {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    let provider = match row.get::<_, Option<String>>(15)?.as_deref() {
+        Some("google_meet") => Some(MeetingProvider::GoogleMeet),
+        Some("microsoft_teams") => Some(MeetingProvider::MicrosoftTeams),
+        None => None,
+        Some(_) => return Err(rusqlite::Error::InvalidQuery),
+    };
     Ok(Metadata {
+        provider,
         id: CaptureId(row.get(0)?),
         schedule,
         capture,
@@ -508,8 +533,8 @@ fn book(
         "INSERT INTO captures (
             id, state, join_at, join_by, stop_at, reserved_until, default_admission,
             max_admission, future_horizon, max_meeting, finalization, teardown,
-            meeting_digest, sealed_link
-         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            meeting_digest, sealed_link, provider
+         ) VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             booking.id.0,
             schedule.join_at().0,
@@ -524,9 +549,11 @@ fn book(
             policy.teardown_ms,
             booking.meeting_digest,
             booking.sealed_link,
+            booking.provider.as_str(),
         ],
     )?;
     Ok(BookOutcome::Accepted(Metadata {
+        provider: Some(booking.provider),
         id: booking.id,
         schedule,
         capture: Capture::scheduled(),

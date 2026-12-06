@@ -21,6 +21,15 @@ pub enum MeetingProvider {
     MicrosoftTeams,
 }
 
+impl MeetingProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GoogleMeet => "google_meet",
+            Self::MicrosoftTeams => "microsoft_teams",
+        }
+    }
+}
+
 #[derive(Eq, PartialEq)]
 /// A provider join URL bounded to 4096 input bytes. Parsing canonicalizes the
 /// scheme, host, and default port while preserving the original path and query.
