@@ -30,7 +30,7 @@ impl MeetingProvider {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 /// A provider join URL bounded to 4096 input bytes. Parsing canonicalizes the
 /// scheme, host, and default port while preserving the original path and query.
 pub struct MeetingLink {

@@ -1,6 +1,7 @@
+#[cfg(unix)]
+pub mod browser_control;
 #[cfg(target_os = "linux")]
 pub mod browser_process;
-
 pub mod config;
 pub mod guest;
 pub mod http;
