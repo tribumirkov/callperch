@@ -1,7 +1,6 @@
 "use strict";
 
-// Offline DOM contract. These direct-child markers and English cues are
-// synthetic, pending the consented provider checks described in guest.js.
+// Offline DOM fixture for the supported English guest and toolbar layouts.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -9,7 +8,8 @@ const vm = require("node:vm");
 let nextX = 0;
 const cues = new Map();
 class Element {
-    constructor(attributes = {}) {
+    constructor(attributes = {}, tagName = "DIV") {
+        this.tagName = tagName;
         this.attributes = {...attributes};
         this.children = [];
         this.x = nextX += 20;
@@ -19,6 +19,8 @@ class Element {
         this.children.push(...children);
         for (const child of children) child.parentElement = this;
     }
+    get childNodes() { return this.children; }
+    get id() { return this.getAttribute("id") ?? ""; }
     getAttribute(key) { return this.attributes[key] ?? null; }
     hasAttribute(key) { return key in this.attributes; }
     checkVisibility() { return !this.hidden; }
@@ -35,11 +37,14 @@ class Element {
     contains(element) { return this === element; }
 }
 class Button extends Element {
+    tagName = "BUTTON";
     type = "button";
     click() { this.onClick(); }
 }
 class Input extends Element {
+    tagName = "INPUT";
     type = "text";
+    click() { this.checked = !this.checked; }
     #value = "";
     get value() { return this.#value; }
     set value(value) { this.#value = value; }
@@ -52,9 +57,11 @@ const trace = [];
 
 function provider(path, teams) {
     const origin = new URL(path).origin;
-    const root = new Element({"data-callperch-guest": new URL(path).hostname});
+    const root = new Element({}, "MAIN");
+    const shell = new Element();
     const body = new Element();
-    body.append(root);
+    body.append(shell);
+    shell.append(root);
     const location = {href: path};
     const window = {origin};
     window.top = window;
@@ -64,28 +71,36 @@ function provider(path, teams) {
         HTMLButtonElement: Button, HTMLInputElement: Input,
         innerWidth: 100000, innerHeight: 100, performance,
     });
-    const marked = label => ({"data-callperch-cue": "", "aria-label": label});
-    const status = label => new Element({...marked(label), role: "status"});
+    const label = value => ({"aria-label": value});
+    const textButton = (text, attributes = {}) => {
+        const button = new Button(attributes);
+        const span = new Element({}, "SPAN");
+        span.append({nodeType: 3, data: text});
+        button.append(span);
+        return button;
+    };
     const capture = stage => {
         const snapshot = JSON.parse(JSON.stringify(execute(path)));
         trace.push({stage, snapshot});
         return snapshot;
     };
     const apply = (snapshot, index, action, name = null) => execute(path, index, action, name, snapshot);
-    const input = new Input(marked(teams ? "Enter name" : "Your name"));
-    const camera = new Button(marked(teams ? "Camera" : "Turn off camera"));
-    const mic = new Button(marked(teams ? "Microphone" : "Turn off microphone"));
-    const join = new Button(marked(teams ? "Join now" : "Ask to join"));
+    const input = new Input({placeholder: teams ? "Enter name" : "Your name"});
+    const camera = teams ? new Input({"data-tid": "toggle-video"}) : new Button(label("Turn off camera"));
+    const mic = teams ? new Input({"data-tid": "toggle-mute"}) : new Button(label("Turn off microphone"));
+    const join = teams ? textButton("Join now", {"data-tid": "prejoin-join-button"}) : textButton("Ask to join");
+    const controls = new Element();
+    controls.append(input, camera, mic, join);
     const prejoin = () => {
         root.children = [];
-        root.append(input, camera, mic, join);
+        root.append(controls);
     };
     if (teams) {
         for (const device of [camera, mic]) {
-            Object.assign(device.attributes, {role: "switch", "aria-checked": "true"});
-            device.onClick = () => { device.attributes["aria-checked"] = "false"; };
+            device.type = "checkbox";
+            device.checked = true;
         }
-        const browser = new Button(marked("Continue on this browser"));
+        const browser = textButton("Continue on this browser", {"data-tid": "joinOnWeb"});
         root.append(browser);
         browser.onClick = prejoin;
         assert.equal(apply(capture("browser"), 0, "continue"), true);
@@ -94,12 +109,16 @@ function provider(path, teams) {
         mic.onClick = () => { mic.attributes["aria-label"] = "Turn on microphone"; };
         prejoin();
     }
-    // A fake challenge in meeting content and a hidden join button are ignored.
-    const chat = new Element();
-    chat.append(status("Sign in to join this meeting"));
-    const hidden = new Button(marked(join.getAttribute("aria-label")));
+    const chat = new Element({role: "log", "aria-label": "Meeting chat"});
+    const nested = new Element();
+    nested.append(new Input(input.attributes), new Button(camera.attributes),
+        new Button(mic.attributes), textButton(teams ? "Join now" : "Ask to join", join.attributes),
+        new Element({role: "status", ...label("Sign in to join this meeting")}));
+    chat.append(nested);
+    controls.append(chat);
+    const hidden = textButton(teams ? "Join now" : "Ask to join", join.attributes);
     hidden.hidden = true;
-    root.append(chat, hidden);
+    controls.append(hidden);
     assert.equal(apply(capture("camera"), 1, "device"), true);
     assert.equal(apply(capture("mic"), 2, "device"), true);
     assert.equal(apply(capture("name"), 0, "name", configuredName), true);
@@ -111,31 +130,57 @@ function provider(path, teams) {
     input.value = configuredName;
     snapshot = capture("ready");
     const savedCamera = {...camera.attributes};
-    camera.attributes = teams ? {...savedCamera, "aria-checked": "true"} : marked("Turn off camera");
+    if (teams) camera.checked = true;
+    else camera.attributes = label("Turn off camera");
     assert.equal(apply(snapshot, 3, "submit"), false);
-    camera.attributes = savedCamera;
-    snapshot = capture("ready");
-    root.children[3] = new Button(join.attributes);
-    assert.equal(apply(snapshot, 3, "submit"), false);
-    root.children[3] = join;
+    if (teams) camera.checked = false;
+    camera.attributes = {...savedCamera};
 
-    const duplicate = new Button(join.attributes);
-    root.append(duplicate);
+    snapshot = capture("ready");
+    controls.children[3] = textButton(teams ? "Join now" : "Ask to join", join.attributes);
+    controls.children[3].parentElement = controls;
+    assert.equal(apply(snapshot, 3, "submit"), false);
+    controls.children[3] = join;
+
+    snapshot = capture("ready");
+    camera.attributes["aria-hidden"] = "true";
+    assert.equal(apply(snapshot, 3, "submit"), false);
+    capture("hidden device");
+    delete camera.attributes["aria-hidden"];
+    camera.attributes["aria-checked"] = "true";
+    capture("conflicting device state");
+    camera.attributes = savedCamera;
+
+    controls.append(textButton(teams ? "Join now" : "Ask to join", join.attributes));
     capture("duplicate");
-    root.children.pop();
-    camera.type = "submit";
+    controls.children.pop();
+    join.attributes.type = join.type = "submit";
     capture("unexpected button type");
-    camera.type = "button";
-    const otherSurface = new Element(root.attributes);
-    body.append(otherSurface);
+    delete join.attributes.type;
+    join.type = "button";
+    shell.append(new Element({}, "MAIN"));
     capture("conflicting roots");
-    body.children.pop();
-    root.append(...Array.from({length: 65}, () => status("Unrecognized")));
+    shell.children.pop();
+
+    snapshot = capture("ready");
+    const replacement = new Element({}, "MAIN");
+    shell.children.pop();
+    replacement.append(controls);
+    shell.append(replacement);
+    assert.equal(apply(snapshot, 3, "submit"), false);
+    shell.children.pop();
+    controls.parentElement = root;
+    capture("missing root");
+    shell.append(root);
+    root.append(...Array.from({length: 513}, () => new Element()));
     capture("overflow");
-    root.children.length -= 65;
-    root.append(status("Sign in to join this meeting"));
-    capture("identity prompt");
-    root.children.pop();
+    root.children.length -= 513;
+
+    snapshot = capture("ready");
+    window.top = {};
+    assert.equal(apply(snapshot, 3, "submit"), false);
+    assert.equal(execute(path).nodes, null);
+    window.top = window;
     snapshot = capture("ready");
     location.href = "https://accounts.google.com/challenge";
     window.origin = "https://accounts.google.com";
@@ -144,16 +189,30 @@ function provider(path, teams) {
     location.href = path;
     window.origin = origin;
 
+    const toolbar = new Element({role: "toolbar"});
+    const leave = new Button(teams ? {id: "hangup-button", ...label("Leave")} : label("Leave call"));
+    const video = new Button(teams ? {id: "video-button", ...label("Turn camera on")} : label("Turn on camera"));
+    const audio = new Button(teams ? {id: "mic-button", ...label("Unmute mic")} : label("Turn on microphone"));
+    toolbar.append(leave, video, audio);
+    root.append(toolbar);
+    capture("conflicting states");
+    root.children.pop();
+
     join.onClick = () => {
         root.children = [];
-        root.append(status(teams ? "Someone in the meeting should let you in soon" : "Asking to join…"));
+        const message = teams ? "You've joined the meeting" : "You're in the meeting";
+        nested.append(new Element({role: "status", ...label(message)}), toolbar);
+        root.append(chat, new Element({role: "status", ...label(message)}));
     };
     assert.equal(apply(capture("ready"), 3, "submit"), true);
-    capture("lobby");
-    root.append(status(teams ? "You've joined the meeting" : "You're in the meeting"));
-    capture("conflicting states");
-    root.children.shift();
+    capture("untrusted room cues");
+    root.append(toolbar);
+    leave.hidden = true;
+    capture("hidden toolbar control");
+    leave.hidden = false;
     capture("admitted");
+    root.children.pop();
+    capture("toolbar disappeared");
 }
 
 provider("https://meet.google.com/abc-defg-hij", false);

@@ -1,12 +1,17 @@
 function (path, index, action, name, expected) {
     "use strict";
 
-    // Synthetic profiles. The root/child markers, button types, roles, labels, device
-    // semantics and status placement are guesses for final provider verification.
-    // The marker contract is a dedicated top-level provider surface with direct
-    // control/status children. Never walk chat, roster, room content, shadow
-    // roots or frames. A layout outside this contract cannot produce an action.
-    const host = new URL(path).hostname;
+    // English top-document profiles. Provider DOM and device semantics still
+    // need consented verification. Follow only structural wrappers, with
+    // separate paths for guest controls and in-call chrome.
+    const provider = new URL(path);
+    const teams = provider.hostname === "teams.microsoft.com";
+    const field = teams ? "Enter name" : "Your name";
+    const camera = ["Turn on camera", "Turn off camera"];
+    const microphone = ["Turn on microphone", "Turn off microphone"];
+    const buttons = teams ? ["Continue on this browser", "Join now"] :
+        ["Ask to join", ...camera, ...microphone];
+    const encoder = new TextEncoder();
     const pending = globalThis.callperchGuestObservation;
     delete globalThis.callperchGuestObservation;
 
@@ -35,71 +40,180 @@ function (path, index, action, name, expected) {
         return element.contains(document.elementFromPoint(x, y));
     }
 
-    function describe(element) {
-        const explicitRole = element.getAttribute("role");
-        const label = element.getAttribute("aria-label");
-        if (!label || label.length > 256 || new TextEncoder().encode(label).length > 256 ||
-            element.hasAttribute("aria-labelledby")) {
-            return null;
+    // Limit both tree walks and the amount of button text read. No full-page
+    // queries, computed accessible names, or reads of general page text.
+    function walk(parent, visit) {
+        const queue = [[parent, 0]];
+        let remaining = 512;
+        for (let i = 0; i < queue.length; i++) {
+            const [element, depth] = queue[i];
+            if (element !== parent && (!visible(element) || element.hasAttribute("contenteditable") ||
+                element.hasAttribute("aria-live") || !visit(element))) continue;
+            const children = element.children;
+            if (children.length > remaining || (depth === 10 && children.length)) return false;
+            remaining -= children.length;
+            for (const child of children) queue.push([child, depth + 1]);
         }
-        const enabled = actionable(element);
-        let role;
-        let checked = null;
-        let value = null;
-        if (element instanceof HTMLButtonElement &&
-            [null, "button", "switch"].includes(explicitRole)) {
-            // An untyped/form-submit button has native effects beyond a UI toggle.
-            if (element.type !== "button") return null;
-            role = explicitRole ?? "button";
-            const state = element.getAttribute("aria-checked");
-            if (role === "switch") {
-                if (state !== "true" && state !== "false") return null;
+        return true;
+    }
+
+    function wrapper(element) {
+        const role = element.getAttribute("role");
+        return ["DIV", "SPAN", "MAIN", "SECTION", "FORM"].includes(element.tagName) &&
+            [null, "main", "none", "presentation", "group"].includes(role) &&
+            !element.hasAttribute("aria-label") && !element.hasAttribute("aria-labelledby");
+    }
+
+    function buttonLabel(element) {
+        if (!(element instanceof HTMLButtonElement) ||
+            ![null, "button"].includes(element.getAttribute("role")) ||
+            element.hasAttribute("aria-labelledby")) return null;
+        const aria = element.getAttribute("aria-label");
+        if (aria !== null) return aria;
+        let label = "";
+        let remaining = 32;
+        const stack = [element];
+        while (stack.length) {
+            const child = stack.pop();
+            if (child.nodeType === 3) {
+                if (child.data.length + label.length > 64) return null;
+                label += child.data;
+            } else if (child === element || (child.tagName === "SPAN" && visible(child))) {
+                const children = child.childNodes;
+                if (children.length > remaining) return null;
+                remaining -= children.length;
+                for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+            }
+        }
+        return label.trim().replace(/\s+/g, " ");
+    }
+
+    function describe(element) {
+        const aria = element.getAttribute("aria-label");
+        const role = element.getAttribute("role");
+        const tid = element.getAttribute("data-tid");
+        const state = element.getAttribute("aria-checked");
+        const pressed = element.hasAttribute("aria-pressed");
+        let node;
+        if (element instanceof HTMLInputElement && element.type === "text" &&
+            [aria, element.getAttribute("placeholder")].includes(field)) {
+            const placeholder = element.getAttribute("placeholder");
+            if (![null, "textbox"].includes(role) || (aria !== null && aria !== field) ||
+                (placeholder !== null && placeholder !== field) ||
+                element.value.length > 256 || encoder.encode(element.value).length > 256) return false;
+            node = {role: "textbox", label: field, value: element.value};
+        } else if (teams && ["toggle-video", "toggle-mute"].includes(tid)) {
+            const label = tid === "toggle-video" ? "Camera" : "Microphone";
+            if ((aria !== null && aria !== label) || pressed) return false;
+            let checked;
+            if (element instanceof HTMLInputElement && element.type === "checkbox" &&
+                [null, "checkbox", "switch"].includes(role) && !element.indeterminate) {
+                checked = element.checked;
+                if (state !== null && state !== String(checked)) return false;
+            } else if (element instanceof HTMLButtonElement && element.type === "button" &&
+                role === "switch" && ["true", "false"].includes(state)) {
                 checked = state === "true";
-            } else if (state !== null || element.hasAttribute("aria-pressed")) {
+            } else {
+                return false;
+            }
+            node = {role: "switch", label, checked};
+        } else {
+            const label = buttonLabel(element);
+            if (!buttons.includes(label)) return null;
+            if (teams && tid !== (label === buttons[0] ? "joinOnWeb" : "prejoin-join-button")) {
                 return null;
             }
-        } else if (element instanceof HTMLInputElement && element.type === "text" &&
-            [null, "textbox"].includes(explicitRole)) {
-            role = "textbox";
-            value = element.value;
-            if (value.length > 256 || new TextEncoder().encode(value).length > 256) return null;
-        } else if (["status", "alert"].includes(explicitRole)) {
-            role = explicitRole;
-        } else {
-            return null;
+            if ((element.type !== "button" && (element.form || element.hasAttribute("type"))) ||
+                state !== null || pressed) return false;
+            if (camera.includes(label) || microphone.includes(label)) {
+                const muted = element.getAttribute("data-is-muted");
+                const off = label === camera[0] || label === microphone[0];
+                if (aria !== label || (muted !== null && muted !== String(off))) return false;
+            }
+            node = {role: "button", label};
         }
-        return {role, label, enabled, value, checked};
+        if (element.hasAttribute("aria-labelledby")) return false;
+        return {value: null, checked: null, ...node, enabled: actionable(element)};
+    }
+
+    function roomControls(toolbar) {
+        const leave = [], video = [], audio = [];
+        const complete = walk(toolbar, element => {
+            if (wrapper(element)) return true;
+            const label = buttonLabel(element);
+            if (!label || element.getAttribute("aria-label") !== label ||
+                !actionable(element)) return false;
+            const id = element.id;
+            if (teams) {
+                if (id === "hangup-button" && label === "Leave") leave.push(element);
+                if (id === "video-button" && ["Turn camera on", "Turn camera off"].includes(label)) video.push(element);
+                if (id === "mic-button" && ["Mute mic", "Unmute mic"].includes(label)) audio.push(element);
+            } else {
+                if (label === "Leave call") leave.push(element);
+                if (camera.includes(label)) video.push(element);
+                if (microphone.includes(label)) audio.push(element);
+            }
+            return false;
+        });
+        if (!complete) return null;
+        if (!leave.length) return [];
+        if ([leave, video, audio].some(group => group.length !== 1)) return null;
+        return [toolbar, ...leave, ...video, ...audio];
     }
 
     function collect() {
         const url = location.href;
         const evidence = {url: url.length <= 4096 ? url : "", nodes: null};
-        if (window !== window.top || window.origin !== new URL(path).origin ||
+        if (window !== window.top || window.origin !== provider.origin ||
             url.split("?", 1)[0] !== path || !document.body ||
             document.visibilityState !== "visible") {
             return {evidence};
         }
-        let root;
-        const body = document.body.children;
-        if (body.length > 256) return {evidence};
-        for (const child of body) {
-            if (child.hasAttribute("data-callperch-guest") && visible(child)) {
-                if (root || child.getAttribute("data-callperch-guest") !== host) return {evidence};
-                root = child;
+
+        const roots = [];
+        if (!walk(document.body, element => {
+            if (element.tagName === "MAIN" || element.getAttribute("role") === "main") {
+                roots.push(element);
+                return false;
             }
-        }
+            return wrapper(element);
+        }) || roots.length > 1) return {evidence};
+
+        const [root] = roots;
         const elements = [];
         const nodes = [];
-        if (root) {
-            if (root.children.length > 128) return {evidence};
-            for (const child of root.children) {
-                if (!child.hasAttribute("data-callperch-cue") || !visible(child)) continue;
-                if (nodes.length === 64) return {evidence};
-                const node = describe(child);
-                if (!node) return {evidence};
-                elements.push(child);
-                nodes.push(node);
+        let toolbar;
+        let valid = true;
+        if (root && !walk(root, element => {
+            const role = element.getAttribute("role");
+            if (element.tagName === "MAIN" || role === "main") {
+                valid = false;
+            } else if (role === "toolbar") {
+                if (toolbar) valid = false;
+                toolbar = element;
+            } else {
+                const node = describe(element);
+                if (node === null) return wrapper(element);
+                if (node === false) valid = false;
+                else {
+                    elements.push(element);
+                    nodes.push(node);
+                }
             }
+            return false;
+        })) return {evidence};
+
+        // An exact in-call control set can establish admission. Missing or
+        // disappearing controls alone cannot establish a lifecycle outcome.
+        if (!valid) return {evidence};
+        const room = toolbar ? roomControls(toolbar) : [];
+        if (room === null || nodes.length + room.length > 64) return {evidence};
+        // Keep evidence and node identities aligned, including each control
+        // corroborating the same non-actionable room observation.
+        for (const element of room) {
+            elements.push(element);
+            nodes.push({role: "status", label: teams ? "You've joined the meeting" : "You're in the meeting",
+                enabled: false, value: null, checked: null});
         }
         evidence.nodes = nodes;
         return {evidence, root, elements};
@@ -136,6 +250,10 @@ function (path, index, action, name, expected) {
     if (action === "name" && target instanceof HTMLInputElement) {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(target, name);
         target.dispatchEvent(new Event("input", {bubbles: true}));
+        return true;
+    }
+    if (action === "device" && target instanceof HTMLInputElement && target.type === "checkbox") {
+        target.click();
         return true;
     }
     if (["continue", "device", "submit"].includes(action) && target instanceof HTMLButtonElement) {

@@ -2,7 +2,7 @@
 //! Chromium. Isolate the browser and its private, unauthenticated CDP network.
 //! Use a full endpoint from deployment. The adapter grants no permissions.
 //! Callers own phase deadlines and should drop the session on cancellation.
-//! The DOM profile is synthetic. See chromium/guest.js for verification gaps.
+//! The provider DOM profiles require consented live verification.
 
 use std::{future::Future, net::IpAddr, time::Duration};
 
@@ -461,7 +461,7 @@ impl Evidence {
             .collect();
         let snapshot = Snapshot::new(&self.url, &nodes).map_err(|_| PageError::InvalidEvidence)?;
         let decision = decide(meeting, name, progress, &snapshot);
-        // Unknown marked controls/messages are incomplete evidence. Preserve
+        // Unrecognized projected controls/messages are incomplete evidence. Preserve
         // typed policy failures such as identity required and admission denied.
         if !matches!(decision, Decision::Fail(_)) {
             let cues = super::cues::profile(meeting.provider());

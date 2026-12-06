@@ -1,4 +1,4 @@
-//! Exact, role-scoped cues for the synthetic guest profiles.
+//! Exact, role-scoped cues for the guest policy.
 //!
 //! Documented guest entry:
 //! - Meet: enter a name, then "Ask to join".
@@ -7,9 +7,9 @@
 //!   select "Join now". Organizer policy can require sign-in or a passcode.
 //!   https://support.microsoft.com/en-gb/teams/meetings/join-a-meeting-without-an-account-in-microsoft-teams
 //!
-//! Accessible names/roles, device state mapping, and lifecycle messages
-//! below are fixture assumptions. Verify exact strings, roles, active UI
-//! containers, and Teams' browser handoff URL before wiring a live adapter.
+//! The Chromium collector projects provider DOM observations into these cues.
+//! Verify the supported layouts, device semantics, lifecycle evidence, and
+//! Teams' browser handoff URL in consented calls before release.
 //! An optional sign-in link on a guest form is distinct from an identity prompt.
 
 use super::{Node, Role, Surface};
