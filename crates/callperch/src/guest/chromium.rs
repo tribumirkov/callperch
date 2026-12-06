@@ -9,14 +9,20 @@ use std::{future::Future, net::IpAddr, time::Duration};
 use chromiumoxide::{
     Browser, Page,
     cdp::browser_protocol::{
-        page::{CreateIsolatedWorldParams, FrameId, NavigateParams},
+        page::{
+            AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams, FrameId,
+            NavigateParams,
+        },
         target::{CreateBrowserContextParams, CreateTargetParams},
     },
-    cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams, ExecutionContextId},
+    cdp::js_protocol::runtime::{
+        CallArgument, CallFunctionOnParams, EvaluateParams, ExecutionContextId, ReleaseObjectParams,
+    },
     handler::HandlerConfig,
 };
 use futures_util::StreamExt;
 use http::Uri;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -24,6 +30,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
+
+mod audio;
+
+pub use audio::{AudioBatch, AudioFrame, PCM_SAMPLE_RATE};
 
 use super::{
     Action, Decision, Failure, Node, Progress, Role, Snapshot, decide, validate_navigation,
@@ -42,6 +52,8 @@ pub enum PageError {
     SessionLost,
     NavigationFailed,
     InvalidEvidence,
+    AudioUnavailable,
+    InvalidAudio,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,12 +69,14 @@ pub struct ChromiumGuest {
     name: String,
     progress: Progress,
     pending: Option<Action>,
+    audio: Option<audio::Audio>,
 }
 
 struct Session {
     _connection: Connection,
     page: Page,
     frame: FrameId,
+    audio_key: String,
 }
 
 struct Connection(JoinHandle<()>);
@@ -105,6 +119,23 @@ impl ChromiumGuest {
         let mut target = CreateTargetParams::new("about:blank");
         target.browser_context_id = Some(context);
         let page = command(browser.new_page(target)).await?;
+        let mut key = [0; 32];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| PageError::AudioUnavailable)?;
+        let audio_key = key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let path = meeting.as_str().split('?').next().expect("validated URL");
+        let source = format!(
+            "{}({}, {}, {});",
+            include_str!("chromium/audio.js").trim_end(),
+            json!(path),
+            json!(audio_key),
+            json!(include_str!("chromium/audio-worklet.js")),
+        );
+        command(page.execute(AddScriptToEvaluateOnNewDocumentParams::new(source))).await?;
         let navigation = command(page.execute(NavigateParams::new(meeting.as_str())))
             .await?
             .result;
@@ -115,6 +146,7 @@ impl ChromiumGuest {
             _connection: connection,
             page,
             frame: navigation.frame_id,
+            audio_key,
         };
         wait_for_document(|| document_ready(&session)).await?;
         Ok(Self {
@@ -123,6 +155,7 @@ impl ChromiumGuest {
             name,
             progress: Progress::Preparing,
             pending: None,
+            audio: None,
         })
     }
 
@@ -140,7 +173,41 @@ impl ChromiumGuest {
         Ok(step)
     }
 
+    /// Start collection after a successful admission step. The caller derives
+    /// the sample limit from its capture budget and owns the hard stop timer.
+    /// Dropping the guest or cancelling an in-flight CDP call ends the session.
+    pub async fn start_audio(&mut self, sample_limit: u64) -> Result<(), PageError> {
+        let audio = self.audio.as_mut().ok_or(PageError::AudioUnavailable)?;
+        let session = self.session.take().ok_or(PageError::SessionLost)?;
+        audio.start(&session, sample_limit).await?;
+        self.session = Some(session);
+        Ok(())
+    }
+
+    /// Take one bounded batch from the admitted document. A malformed batch
+    /// or interrupted collection drops the session without returning any PCM.
+    pub async fn read_audio(&mut self) -> Result<AudioBatch, PageError> {
+        let audio = self.audio.as_mut().ok_or(PageError::AudioUnavailable)?;
+        let session = self.session.take().ok_or(PageError::SessionLost)?;
+        let batch = audio.read(&session).await?;
+        self.session = Some(session);
+        Ok(batch)
+    }
+
     async fn step_inner(&mut self, session: &Session) -> Result<Step, PageError> {
+        // Bind the controller to the document before collecting admission
+        // evidence. A cross-document navigation invalidates the CDP object.
+        let control = if self.progress == Progress::EntrySubmitted {
+            let mut probe = EvaluateParams::new("this.__callperchAudio");
+            probe.silent = Some(true);
+            command(session.page.execute(probe))
+                .await?
+                .result
+                .result
+                .object_id
+        } else {
+            None
+        };
         let context = isolated_world(session).await?;
         let path = self
             .meeting
@@ -202,8 +269,11 @@ impl ChromiumGuest {
         ) {
             evaluate(session, context, [json!(path), Value::Null]).await?;
         }
-        if decision == Decision::Admitted {
+        if decision == Decision::Admitted && self.progress == Progress::EntrySubmitted {
+            self.audio = control.map(|object| audio::Audio::admitted(object, evidence.url));
             self.progress = Progress::InCall;
+        } else if let Some(object) = control {
+            command(session.page.execute(ReleaseObjectParams::new(object))).await?;
         }
         Ok(step)
     }
@@ -275,6 +345,14 @@ async fn call_function(
 ) -> Result<Value, PageError> {
     let mut call = CallFunctionOnParams::new(function);
     call.execution_context_id = Some(context);
+    self::call(session, call, arguments).await
+}
+
+async fn call(
+    session: &Session,
+    mut call: CallFunctionOnParams,
+    arguments: impl IntoIterator<Item = Value>,
+) -> Result<Value, PageError> {
     call.arguments = Some(
         arguments
             .into_iter()
