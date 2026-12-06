@@ -4,7 +4,11 @@ use capture_core::{CaptureEnd, Interruption, JoinFailure};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{Capture, CaptureTranscription, ControlSocket, Observation, Response, WireError};
-use crate::{browser_control::ProtocolError, transcription::BridgeError};
+use crate::{
+    browser_control::{ProtocolError, SpeakerCoverage, SpeakerLabel},
+    journal::Speaker,
+    transcription::BridgeError,
+};
 
 const FINAL_DRAIN: Duration = Duration::from_secs(30);
 
@@ -49,6 +53,39 @@ impl Guest {
     }
 }
 
+/// At most one proof is accepted before its exact PCM frame. Additional
+/// observations make that frame ambiguous, and loss drops any staged proof.
+#[derive(Default)]
+enum FrameEvidence {
+    #[default]
+    Empty,
+    Ambiguous,
+    Covered(SpeakerCoverage, SpeakerLabel),
+}
+
+impl FrameEvidence {
+    fn observe(&mut self, coverage: Option<SpeakerCoverage>, label: Option<SpeakerLabel>) {
+        *self = match (&*self, coverage, label) {
+            (Self::Empty, Some(coverage), Some(label)) => Self::Covered(coverage, label),
+            _ => Self::Ambiguous,
+        };
+    }
+
+    fn take(&mut self, start: u64, end: u64) -> Option<Speaker> {
+        match std::mem::take(self) {
+            Self::Covered(coverage, label)
+                if coverage.start_sample == start && coverage.end_sample == end =>
+            {
+                Some(Speaker {
+                    id: label.participant_id,
+                    display_name: Some(label.display_name?),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Capture {
     pub(super) async fn observe(
         &self,
@@ -59,6 +96,7 @@ impl Capture {
         let mut guest = Guest::Starting;
         let mut cursor = 0;
         let mut initial_loss_end = 0;
+        let mut evidence = FrameEvidence::default();
         let end = loop {
             let by = match guest {
                 Guest::Starting => self.observations.instant(self.launch_by),
@@ -113,9 +151,14 @@ impl Capture {
                     return;
                 }
                 Response::Ended { reason } => break reason.into(),
-                // A mixed PCM stream and a platform activity indicator alone
-                // do not establish which participant spoke a given turn.
-                Response::Speaker { .. } if matches!(guest, Guest::Admitted | Guest::Ready) => {
+                Response::Speaker {
+                    coverage,
+                    participant,
+                    ..
+                } if matches!(guest, Guest::Admitted | Guest::Ready) => {
+                    if guest == Guest::Ready {
+                        evidence.observe(coverage, participant);
+                    }
                     continue;
                 }
                 Response::AudioLoss {
@@ -137,11 +180,13 @@ impl Capture {
                         .copied()
                         .map(i16::from_le_bytes)
                         .collect();
-                    cursor = start_sample + u64::from(sample_count);
+                    let end_sample = start_sample + u64::from(sample_count);
+                    let speaker = evidence.take(start_sample, end_sample);
+                    cursor = end_sample;
                     tokio::select! {
                         biased;
                         () = sleep_until(stop) => None,
-                        result = bridge.push(start_sample, &pcm, |event| events.push(event)) => Some(result),
+                        result = bridge.push_labeled(start_sample, &pcm, speaker, |event| events.push(event)) => Some(result),
                     }
                 }
                 Response::AudioLoss {
@@ -149,6 +194,7 @@ impl Capture {
                     end_sample,
                 } if guest == Guest::Ready && start_sample >= cursor => {
                     cursor = end_sample;
+                    evidence = FrameEvidence::Empty;
                     tokio::select! {
                         biased;
                         () = sleep_until(stop) => None,

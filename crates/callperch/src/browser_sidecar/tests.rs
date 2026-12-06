@@ -85,6 +85,13 @@ impl capture::Guest for FixtureGuest {
                 frames: vec![AudioFrame {
                     interval: SampleInterval::new(1, 2).unwrap(),
                     pcm16_le: vec![0, 0],
+                    speaker: Some(crate::guest::chromium::FrameSpeaker {
+                        observed_at_sample: 20,
+                        participant: crate::browser_control::SpeakerLabel {
+                            participant_id: "p1".into(),
+                            display_name: Some("Alex".into()),
+                        },
+                    }),
                 }],
                 missing: vec![SampleInterval::new(0, 1).unwrap()],
             });
@@ -311,6 +318,17 @@ async fn lobby_and_hard_stop_deadlines_trigger_cleanup_and_order_audio() {
             start_sample: 0,
             end_sample: 1
         }
+    ));
+    assert!(matches!(
+        read(&mut capture).await,
+        Response::Speaker {
+            observed_at_sample: 20,
+            coverage: Some(crate::browser_control::SpeakerCoverage {
+                start_sample: 1,
+                end_sample: 2,
+            }),
+            participant: Some(label),
+        } if label.participant_id == "p1"
     ));
     assert!(matches!(
         read(&mut capture).await,

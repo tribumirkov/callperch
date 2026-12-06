@@ -12,7 +12,11 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use super::*;
-use crate::{browser_control::RunMessage, journal::CaptureId, runtime::SupervisorEvent};
+use crate::{
+    browser_control::{RunMessage, SpeakerCoverage, SpeakerLabel},
+    journal::CaptureId,
+    runtime::SupervisorEvent,
+};
 
 const WAIT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(100);
@@ -187,6 +191,165 @@ async fn ready(sidecar: &Sidecar, events: &mut mpsc::Receiver<SupervisorEvent>) 
     socket
 }
 
+fn activity(start: u64, count: u16, id: &str, name: Option<&str>) -> Response {
+    let end = start + u64::from(count);
+    Response::Speaker {
+        // Deliberately offset the observation clock from the covered interval.
+        observed_at_sample: end + 4_800,
+        coverage: Some(SpeakerCoverage {
+            start_sample: start,
+            end_sample: end,
+        }),
+        participant: Some(SpeakerLabel {
+            participant_id: id.into(),
+            display_name: name.map(str::to_owned),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn speaker_replay_uses_only_complete_exclusive_coverage_on_original_samples() {
+    let sidecar = Sidecar::bind();
+    let (observations, mut events) = Observations::fixture();
+    let (endpoint, backend) = backend().await;
+    let mut supervisor = client(&sidecar, observations, endpoint);
+    assert_eq!(
+        submit_until(&mut supervisor, Duration::from_secs(60)).unwrap(),
+        LaunchStatus::Requested
+    );
+    let mut backend = timeout(WAIT, backend).await.unwrap().unwrap();
+    let mut socket = ready(&sidecar, &mut events).await;
+
+    const FRAME: u16 = 2_400;
+    let mut start = 0;
+    for (turn, expected) in [
+        ("clear", Some("p1")),
+        ("same visible name", Some("p2")),
+        ("missing", None),
+        ("late observation", None),
+        ("overlap", None),
+        ("transition", None),
+        ("hidden", None),
+        ("imprecise", None),
+        ("observation only", None),
+    ] {
+        for frame in 0..50 {
+            let id = match turn {
+                "same visible name" => "p2",
+                "transition" if frame >= 25 => "p2",
+                _ => "p1",
+            };
+            let name = (turn != "hidden" || frame != 25).then_some("Alex");
+            match (turn, frame) {
+                ("missing" | "late observation", 25) => {}
+                ("observation only", 25) => {
+                    send(
+                        &mut socket,
+                        Response::Speaker {
+                            observed_at_sample: start,
+                            coverage: None,
+                            participant: Some(SpeakerLabel {
+                                participant_id: id.into(),
+                                display_name: name.map(str::to_owned),
+                            }),
+                        },
+                    )
+                    .await;
+                }
+                ("imprecise", 25) => {
+                    send(&mut socket, activity(start + 1, FRAME - 1, id, name)).await;
+                }
+                _ => send(&mut socket, activity(start, FRAME, id, name)).await,
+            }
+            if turn == "overlap" && frame == 25 {
+                send(&mut socket, activity(start, FRAME, "p2", name)).await;
+            }
+            send(
+                &mut socket,
+                Response::Audio {
+                    start_sample: start,
+                    sample_count: FRAME,
+                    pcm16le: vec![0; usize::from(FRAME) * 2],
+                },
+            )
+            .await;
+            if turn == "late observation" && frame == 25 {
+                send(&mut socket, activity(start, FRAME, id, name)).await;
+            }
+            start += u64::from(FRAME);
+            assert_eq!(
+                command(&mut backend).await["type"],
+                "input_audio_buffer.append"
+            );
+        }
+        assert_eq!(
+            command(&mut backend).await["type"],
+            "input_audio_buffer.commit"
+        );
+        let index = start / 120_000 - 1;
+        let previous = index.checked_sub(1).map(|id| id.to_string());
+        text(
+            &mut backend,
+            json!({
+                "type":"input_audio_buffer.committed", "item_id":index.to_string(),
+                "previous_item_id":previous
+            }),
+        )
+        .await;
+        // Hold the first final until the second turn is committed and finalize
+        // the second first, while both participants have the same visible name.
+        if index == 0 {
+            continue;
+        }
+        text(
+            &mut backend,
+            json!({
+                "type":"conversation.item.input_audio_transcription.completed",
+                "item_id":index.to_string(),"content_index":0,"transcript":turn
+            }),
+        )
+        .await;
+        if index == 1 {
+            text(
+                &mut backend,
+                json!({
+                    "type":"conversation.item.input_audio_transcription.completed",
+                    "item_id":"0","content_index":0,"transcript":"clear"
+                }),
+            )
+            .await;
+            assert!(matches!(event(&mut events).await, Observation::Turn(turn)
+                if (turn.start_ms, turn.end_ms) == (0, 5_000)
+                    && turn.text == "clear"
+                    && turn.speaker.as_ref().is_some_and(|speaker| speaker.id == "p1"
+                        && speaker.display_name.as_deref() == Some("Alex"))));
+        }
+        assert!(matches!(event(&mut events).await, Observation::Turn(result)
+            if (result.start_ms, result.end_ms) == (index as i64 * 5_000, (index as i64 + 1) * 5_000)
+                && result.text == turn
+                && result.speaker.as_ref().map(|speaker| speaker.id.as_str()) == expected
+                && result.speaker.as_ref().is_none_or(|speaker| speaker.display_name.as_deref() == Some("Alex"))));
+    }
+    send(
+        &mut socket,
+        Response::Ended {
+            reason: GuestEnd::MeetingEnded,
+        },
+    )
+    .await;
+    assert!(matches!(
+        event(&mut events).await,
+        Observation::End(CaptureEnd::MeetingEnded)
+    ));
+    assert!(matches!(
+        event(&mut events).await,
+        Observation::TranscriptFinished {
+            coverage_gaps: false,
+            ..
+        }
+    ));
+}
+
 #[tokio::test]
 async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() {
     let sidecar = Sidecar::bind();
@@ -211,6 +374,7 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
     assert!(matches!(event(&mut events).await, Observation::Gap(gap)
         if gap.start_ms == 0 && gap.end_ms == 2));
 
+    send(&mut socket, activity(0, 48, "p1", Some("Alex"))).await;
     send(
         &mut socket,
         Response::Audio {

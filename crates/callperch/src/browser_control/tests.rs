@@ -67,6 +67,7 @@ async fn launch_observations_and_audio_roundtrip() {
         Response::Admitted,
         Response::Speaker {
             observed_at_sample: 2,
+            coverage: None,
             participant: Some(SpeakerLabel {
                 participant_id: "p1".into(),
                 display_name: Some("Maya Chen".into()),
@@ -285,6 +286,7 @@ async fn rejects_malformed_audio_and_labels_after_launch() {
         (
             Response::Speaker {
                 observed_at_sample: 0,
+                coverage: None,
                 participant: Some(SpeakerLabel {
                     participant_id: "p1".into(),
                     display_name: Some("x".repeat(MAX_LABEL_BYTES + 1)),

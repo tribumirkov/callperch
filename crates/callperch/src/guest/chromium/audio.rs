@@ -21,6 +21,17 @@ pub struct AudioBatch {
 pub struct AudioFrame {
     pub interval: SampleInterval,
     pub pcm16_le: Vec<u8>,
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    pub(crate) speaker: Option<FrameSpeaker>,
+}
+
+/// Final evidence of exclusive identity across the entire frame. The provider
+/// must account for missing changes, observation lag and transition uncertainty
+/// before emitting PCM with this evidence. The ID is opaque and capture-local.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) struct FrameSpeaker {
+    pub observed_at_sample: u64,
+    pub participant: crate::browser_control::SpeakerLabel,
 }
 
 pub(super) struct Audio {
@@ -138,6 +149,10 @@ fn decode(value: &Value, timeline: &mut AudioTimeline) -> Result<AudioBatch, Pag
         batch.frames.push(AudioFrame {
             interval: accepted.audio,
             pcm16_le,
+            // Neither scoped guest DOM profile establishes exclusive activity
+            // or a measured mapping from its observation clock to these samples.
+            #[cfg(any(target_os = "linux", all(unix, test)))]
+            speaker: None,
         });
         batch.missing.extend(accepted.missing_before);
     }

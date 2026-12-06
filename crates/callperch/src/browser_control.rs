@@ -136,6 +136,10 @@ pub enum Response {
         /// Position at observation time on the input sample clock.
         observed_at_sample: u64,
         participant: Option<SpeakerLabel>,
+        /// Independently aligned proof for the next exact PCM frame.
+        /// Observation time alone never conveys coverage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<SpeakerCoverage>,
     },
     Audio {
         start_sample: u64,
@@ -157,6 +161,13 @@ pub enum GuestEnd {
     Removed,
     BrowserInterrupted,
     AudioDropped,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeakerCoverage {
+    pub start_sample: u64,
+    pub end_sample: u64,
 }
 
 #[derive(Deserialize, Serialize)]

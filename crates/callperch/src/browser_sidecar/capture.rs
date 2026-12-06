@@ -1,7 +1,7 @@
 use capture_core::JoinFailure;
 
 use crate::{
-    browser_control::GuestEnd,
+    browser_control::{GuestEnd, SpeakerCoverage},
     guest::{Decision, Failure, chromium::AudioBatch},
 };
 
@@ -232,6 +232,14 @@ impl Capture<'_> {
             let interval = frame.interval.samples();
             events.push((
                 interval.start,
+                frame.speaker.map(|speaker| Response::Speaker {
+                    observed_at_sample: speaker.observed_at_sample,
+                    participant: Some(speaker.participant),
+                    coverage: Some(SpeakerCoverage {
+                        start_sample: interval.start,
+                        end_sample: interval.end,
+                    }),
+                }),
                 Response::Audio {
                     start_sample: interval.start,
                     sample_count: u16::try_from(interval.end - interval.start)
@@ -244,6 +252,7 @@ impl Capture<'_> {
             let interval = interval.samples();
             events.push((
                 interval.start,
+                None,
                 Response::AudioLoss {
                     start_sample: interval.start,
                     end_sample: interval.end,
@@ -251,9 +260,12 @@ impl Capture<'_> {
             ));
         }
         events.sort_unstable_by_key(|event| event.0);
-        for (_, event) in events {
+        for (_, speaker, event) in events {
             if Instant::now() >= by {
                 return Err(expired.into());
+            }
+            if let Some(speaker) = speaker {
+                self.emit(speaker, by).await?;
             }
             self.emit(event, by).await?;
         }
