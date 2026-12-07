@@ -1,0 +1,28 @@
+create table inet callperch_browser
+table inet callperch_browser {
+    set blocked {
+        type ipv4_addr
+        flags interval
+        elements = { $blocked }
+    }
+
+    chain output {
+        type filter hook output priority -10; policy drop;
+        # CDP selects an ephemeral TCP port on this exact address.
+        oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport 1024-65535 counter accept
+        ip daddr @blocked counter drop
+        oifname "$browser_link" ip saddr $address meta l4proto { tcp, udp } ct state { new, established } counter accept
+        counter drop
+    }
+
+    chain input {
+        type filter hook input priority -10; policy drop;
+        iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport 1024-65535 counter accept
+        iifname "$browser_link" ip daddr $address ct direction reply ct state { established, related } counter accept
+        counter drop
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy drop;
+    }
+}

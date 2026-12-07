@@ -11,14 +11,62 @@ From a fresh clone, install Rust through rustup and build the executable with
 `target/release/callperch --help` for the available roles.
 
 Run the service and browser sidecar as separate processes. The service runs on
-Unix. The sidecar must run as non-root PID 1 inside its own Linux PID and network
-namespaces, with a sandbox-capable Chromium installation and a writable,
-disposable profile root. Provision a deployment-owned control directory with
-mode `0700` and mount it into both roles. Use the same non-root numeric UID in
-both roles so the service can connect to the mode `0600` socket. Keep the
-directory and its ancestors under trusted deployment control, with the
-sidecar as the sole writer of the socket entry. Keep the service environment
-and SQLite volume out of the sidecar namespace.
+Unix. The sidecar needs an exclusive Linux PID namespace with the sidecar as
+non-root PID 1, all container capabilities dropped, no-new-privileges, and a
+sandbox-capable Chromium installation. Use a read-only root filesystem, bounded
+disposable profile and shared-memory mounts, and CPU, memory, and PID limits.
+Mount a deployment-owned control directory with mode `0700` writable in the
+sidecar and read-only in the service. Run both as the same non-root numeric UID
+so the service can connect to the mode `0600` socket. Keep the directory and its
+ancestors under trusted deployment control. Mount the journal and supply
+credentials only in the service. Keep the API on a private interface.
+
+### Linux browser egress
+
+[The egress installer](deploy/egress/install.py) prepares a dedicated routed
+veth. This subsystem supplies the network policy. A launcher using approved,
+digest-pinned application images must still provision the containers and wire
+the startup and teardown sequence below.
+
+1. Create the browser network namespace offline with a dedicated, unbridged
+   veth pair. Keep both ends administratively down. Use the other end in the
+   Linux routing namespace that owns the host's public IPv4 addresses and
+   receives the browser's packets before destination NAT. Keep the service and
+   other containers off this veth. Give the browser a dedicated IPv4 address
+   and use the router as its default gateway once the link is ready.
+2. Expose both namespaces to the trusted launcher as named `ip netns` handles.
+   From the Linux router, run the installer with Python 3, iproute2, nftables,
+   and sysctl. Repeat `--deny` for local prefixes reached over the Internet
+   uplink, including public LAN ranges and any upstream VIP or NAT aliases
+   that lead back to the installation. Use `--no-extra-local-ranges` when the
+   uplink has none. A host routing lookup sees addresses assigned to Linux but
+   cannot identify local aliases owned by upstream infrastructure. Use a
+   dedicated Internet uplink and keep the declared ranges current.
+
+   ```sh
+   python3 deploy/egress/install.py \
+     --router-ns router --browser-ns browser \
+     --router-link cp-edge --browser-link eth0 --uplink uplink \
+     --address 10.77.0.2 --deny "$CALLPERCH_LOCAL_PUBLIC_PREFIX"
+   ```
+
+3. The installer activates the veth after both policies load and IPv6 checks
+   pass. Start the sidecar only after successful activation and routing setup.
+   If setup fails, retire the incomplete setup. The launcher owns routing,
+   IPv4 forwarding and any required source NAT. Use direct public IPv4 DNS
+   resolvers in the browser's resolver configuration. Keep the browser link
+   out of forwarding offload, proxies, bridges and other paths that bypass
+   the routing policy. Stop the browser and take the link down before removing
+   rules or changing the topology.
+
+The browser namespace drops IPv6 and disables it with sysctls. It permits
+high-port TCP on `127.0.0.1` for the private CDP listener and denies other IP
+loopback traffic, including Docker's DNS proxy. The router filters before DNAT,
+including a routing lookup for host-owned addresses, and denies host delivery,
+forwarding to any interface other than the Internet uplink, and forwarded
+connections redirected by DNAT. Both layers deny special-use and declared
+local IPv4 ranges. Public IPv4 TCP and UDP carry DNS, HTTPS and media. The
+private Unix control socket uses filesystem permissions independently of IP.
 
 Inside the prepared browser namespace, start the sidecar as PID 1. Adapt the
 executable and directory paths to the files mounted there.
@@ -205,8 +253,10 @@ from `rust-toolchain.toml`. From the repository root, run:
 
 The script checks the locked dependency graph for `capture-core`, formatting,
 Clippy across workspace targets with warnings treated as errors, tests, and a
-locked release build. GitHub Actions runs the same script and checks
-`Cargo.lock` separately with cargo-audit 0.23.0 and fresh RustSec advisory data.
+locked release build. On a Linux host with Docker, nftables, iproute2 and sudo,
+`CALLPERCH_TEST_LINUX_NAMESPACE=1 ./scripts/check` also exercises process
+cleanup and egress in disposable, offline namespaces. GitHub Actions runs
+these checks and audits `Cargo.lock` with fresh RustSec advisory data.
 
 ## Private browser control protocol
 

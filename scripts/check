@@ -60,4 +60,11 @@ print(executable)
                 }
             '
     done
+
+    # Give the fixture an offline routing namespace and a disposable /run.
+    # Named namespace handles and traffic never reach the host network.
+    sudo unshare --mount --net --propagation private sh -ec '
+        mount -t tmpfs tmpfs /run
+        python3 deploy/egress/fixture.py
+    '
 fi
