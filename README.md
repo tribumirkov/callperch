@@ -172,6 +172,10 @@ cleanup budget must cover TERM grace, KILL verification, and 50 ms for polling.
 
 ## Schedule and retrieve a capture
 
+The [OpenAPI contract](openapi.yaml) describes request and response schemas,
+status codes, and authentication. The [versioned transcript fixtures](crates/callperch/tests/fixtures/v1)
+show completed, partial, and legacy transcript fields exercised by HTTP tests.
+
 Arrange participant notice and use a supported meeting you are authorized to
 capture. Save a request in `capture.json` with a `meeting_url` and future UTC
 timestamps `join_at` and `stop_at`. An optional `join_by` sets the admission
