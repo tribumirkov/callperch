@@ -3,13 +3,14 @@
 use std::{path::Path, time::Duration};
 
 use capture_core::{
-    Capture, CommittedText, ResultStatus, RunEvent, RunId, Status, TransitionError,
+    BrowserStatus, Capture, CommittedText, ResultStatus, RunEvent, RunId, Status, TransitionError,
     schedule::{Schedule, ScheduleError, SchedulePolicy, ScheduleRequest, UtcMillis},
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::{
     meeting_link::MeetingProvider,
+    observability::{self, Counter, Lifecycle},
     transcription::{BACKEND_REVISION, MODEL},
 };
 
@@ -21,7 +22,7 @@ pub use transcript::{
 };
 pub(crate) use transcript::{MAX_GAPS, MAX_TEXT_BYTES, MAX_TURNS, valid_turn_text};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,12 +138,21 @@ impl Journal {
         if version < 7 {
             tx.execute_batch(include_str!("journal/v7.sql"))?;
         }
+        if version < 8 {
+            tx.execute_batch(include_str!("journal/v8.sql"))?;
+        }
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if mode != "wal" {
             return Err(JournalError::WalUnavailable);
         }
         Ok(Self { db })
+    }
+
+    pub(crate) fn operational_counters(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, i64>, JournalError> {
+        observability::counters(&self.db)
     }
 
     pub(crate) fn check_writable(&mut self) -> Result<(), JournalError> {
@@ -192,6 +202,7 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock();
         transcript::expire_if_due(&tx, id, now)?;
+        let mut cancelled_run = None;
         let outcome = match load_entry(&tx, id)? {
             None => {
                 if retention::insert_revoke(&tx, id, now, policy)? {
@@ -210,6 +221,14 @@ impl Journal {
                 let previous = metadata.capture.status();
                 let was_available = metadata.capture.result_status() == ResultStatus::Available;
                 metadata.capture.delete();
+                if previous != metadata.capture.status()
+                    && matches!(
+                        metadata.capture.status(),
+                        Status::Cancelling | Status::Cancelled
+                    )
+                {
+                    cancelled_run = owner;
+                }
                 transcript::remove_payload(&tx, id)?;
                 if was_available {
                     persist_checkpoint(&tx, &metadata)?;
@@ -235,6 +254,13 @@ impl Journal {
             }
         };
         tx.commit()?;
+        if let Some(run) = cancelled_run {
+            Lifecycle::new(
+                "capture_cancel_requested",
+                Some(capture_core::Reason::Cancelled),
+            )
+            .log(id, run);
+        }
         Ok(outcome)
     }
 
@@ -309,6 +335,9 @@ impl Journal {
             None
         };
         tx.commit()?;
+        if let Some(claim) = &claim {
+            Lifecycle::new("capture_claimed", None).log(claim.metadata.id, claim.run_id);
+        }
         Ok(claim)
     }
 
@@ -328,6 +357,7 @@ impl Journal {
         event: RunEvent,
     ) -> Result<Metadata, JournalError> {
         self.update_run(id, run, |db, capture| {
+            let was_stopped = capture.browser_status() == BrowserStatus::Stopped;
             capture
                 .observe(run, event)
                 .map_err(JournalError::Transition)?;
@@ -339,7 +369,10 @@ impl Journal {
             {
                 return Err(JournalError::TranscriptPayloadRequired);
             }
-            Ok(())
+            if was_stopped && event == RunEvent::BrowserReaped {
+                return Ok(None);
+            }
+            Ok(Some(observability::run_event(db, event, capture.reason())?))
         })
     }
 
@@ -354,6 +387,7 @@ impl Journal {
     ) -> Result<Metadata, JournalError> {
         self.update_run(id, run, |db, capture| {
             let previous = capture.result_status();
+            let was_stopped = capture.browser_status() == BrowserStatus::Stopped;
             capture.recover(transcript::committed_text(db, id)?);
             capture
                 .observe(run, RunEvent::BrowserReaped)
@@ -363,7 +397,11 @@ impl Journal {
             {
                 transcript::start_lease(db, id, clock())?;
             }
-            Ok(())
+            if !was_stopped {
+                observability::add(db, Counter::BrowserReaped, 1)?;
+            }
+            observability::add(db, Counter::RecoveryReaped, 1)?;
+            Ok(Some(Lifecycle::new("capture_recovered", capture.reason())))
         })
     }
 
@@ -371,18 +409,21 @@ impl Journal {
         &mut self,
         id: CaptureId,
         run: RunId,
-        apply: impl FnOnce(&Connection, &mut Capture) -> Result<(), JournalError>,
+        apply: impl FnOnce(&Connection, &mut Capture) -> Result<Option<Lifecycle>, JournalError>,
     ) -> Result<Metadata, JournalError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut metadata = load_run(&tx, id, run)?;
-        apply(&tx, &mut metadata.capture)?;
+        let lifecycle = apply(&tx, &mut metadata.capture)?;
         if metadata.capture.result_status() == ResultStatus::None {
             transcript::remove_payload(&tx, id)?;
         }
         persist_claimed(&tx, &metadata, run)?;
         tx.commit()?;
+        if let Some(lifecycle) = lifecycle {
+            lifecycle.log(id, run);
+        }
         Ok(metadata)
     }
 }
@@ -522,11 +563,19 @@ fn persist_claimed(db: &Connection, metadata: &Metadata, run: RunId) -> rusqlite
 }
 
 fn expire_queued(db: &Connection, now: UtcMillis) -> rusqlite::Result<usize> {
-    db.execute(
+    let missed = db.execute(
         "UPDATE captures SET state = 'missed', sealed_link = NULL
          WHERE state = 'queued' AND join_by <= ?1",
         [now.0],
-    )
+    )?;
+    if missed != 0 {
+        observability::add(
+            db,
+            Counter::AdmissionWindowMissed,
+            i64::try_from(missed).unwrap_or(i64::MAX),
+        )?;
+    }
+    Ok(missed)
 }
 
 fn book(

@@ -39,6 +39,43 @@ paths:
               schema:
                 $ref: '#/components/schemas/Probe'
               example: {status: not_ready}
+  /v1/metrics:
+    get:
+      operationId: getOperationalMetrics
+      description: >
+        Read aggregate operational counters for this journal using the service
+        bearer credential. Available independently of readiness while the journal
+        can be read. An absent counter means zero. Reads do not reset counters.
+      responses:
+        '200':
+          description: A snapshot of durable counters.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [counters]
+                additionalProperties: false
+                properties:
+                  counters:
+                    type: object
+                    description: Sparse map of fixed service counter names to nonnegative integers.
+                    maxProperties: 28
+                    additionalProperties:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 9223372036854775807
+              example:
+                counters:
+                  join_failure.lobby_timeout: 2
+                  browser_reaped: 2
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v1/captures/{capture_id}:
     parameters:
       - $ref: '#/components/parameters/CaptureId'

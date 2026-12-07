@@ -134,6 +134,7 @@ struct Active {
     stop_at: Duration,
     audio_by: Option<Duration>,
     finalize_by: Option<Duration>,
+    finalizing_since: Option<Duration>,
     reap_by: Option<Duration>,
     finalization: Duration,
     teardown: Duration,
@@ -161,6 +162,7 @@ impl Active {
             stop_at: until(claim.metadata.schedule.stop_at()),
             audio_by: None,
             finalize_by: None,
+            finalizing_since: None,
             reap_by: None,
             finalization: Duration::from_millis(claim.policy.finalization_ms as u64),
             teardown: Duration::from_millis(claim.policy.teardown_ms as u64),
@@ -187,9 +189,15 @@ impl Active {
         self.utc = at;
         if metadata.capture.status() == Status::Finalizing {
             self.finalize_by = Some(ended_elapsed.saturating_add(self.finalization));
+            self.finalizing_since = Some(now.elapsed);
         }
         self.record_cleanup(&metadata, ended_elapsed);
         Ok(metadata)
+    }
+
+    fn finalization_latency(&self, now: Now) -> Option<Duration> {
+        self.finalizing_since
+            .and_then(|start| now.elapsed.checked_sub(start))
     }
 
     fn record_cleanup(&mut self, metadata: &Metadata, elapsed: Duration) {
@@ -237,7 +245,13 @@ impl Active {
         if metadata.capture.status() == Status::Finalizing
             && self.finalize_by.is_some_and(|by| elapsed >= by)
         {
-            metadata = journal.finalize(capture, run, Finalize::TimedOut, || self.utc_at(now))?;
+            metadata = journal.finalize_observed(
+                capture,
+                run,
+                Finalize::TimedOut,
+                || self.utc_at(now),
+                self.finalization_latency(now),
+            )?;
         }
 
         if !matches!(
@@ -308,7 +322,7 @@ impl Active {
             Observation::TranscriptFinished {
                 coverage_gaps,
                 empty_reason,
-            } => journal.finalize(
+            } => journal.finalize_observed(
                 capture,
                 run,
                 Finalize::Publish {
@@ -316,6 +330,7 @@ impl Active {
                     empty_reason,
                 },
                 || at,
+                self.finalization_latency(now),
             )?,
         };
         self.utc = at;

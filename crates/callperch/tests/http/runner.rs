@@ -326,7 +326,7 @@ fn synthetic_runner_enforces_monotonic_admission_hard_stop_and_finalization() {
                     runner
                         .observe(
                             key,
-                            at(stop, START),
+                            at(stop + 10, START),
                             Observation::End(CaptureEnd::MeetingEnded)
                         )
                         .unwrap(),
@@ -334,7 +334,7 @@ fn synthetic_runner_enforces_monotonic_admission_hard_stop_and_finalization() {
                 );
                 driver.confirm_reaping();
                 assert_eq!(
-                    runner.poll(|| at(stop + 1, START)).unwrap(),
+                    runner.poll(|| at(stop + 11, START)).unwrap(),
                     Poll::Active(key)
                 );
                 assert_eq!(
@@ -350,6 +350,19 @@ fn synthetic_runner_enforces_monotonic_admission_hard_stop_and_finalization() {
                 let Reply(code, _, body) = download(&app, TRANSCRIPT, &[AUTH]).await;
                 assert_eq!(code, StatusCode::OK);
                 assert_eq!(body["coverage_gaps"][0]["start_ms"], 115);
+                metrics(&app).await.json(
+                    StatusCode::OK,
+                    json!({"counters": {
+                        "audio_dropped_ms": 15,
+                        "browser_reaped": 1,
+                        "coverage_gap.audio_dropped": 1,
+                        "finalization_latency_ms": 119_990,
+                        "finalization_latency_samples": 1,
+                        "finalization_timed_out": 1,
+                        "transcript_turns": 1,
+                        "unattributed_turns": 1
+                    }}),
+                );
             } else {
                 apply(&mut runner, key, 2, Observation::BrowserStarted);
                 apply(&mut runner, key, 3, Observation::Lobby);
@@ -369,6 +382,12 @@ fn synthetic_runner_enforces_monotonic_admission_hard_stop_and_finalization() {
                 assert_eq!(
                     runner.poll(|| at(300_002, START)).unwrap(),
                     Poll::Reaping(key)
+                );
+                metrics(&app).await.json(
+                    StatusCode::OK,
+                    json!({"counters": {
+                        "join_failure.lobby_timeout": 1
+                    }}),
                 );
             }
         }
@@ -671,5 +690,161 @@ fn shutdown_preserves_committed_text_after_browser_was_already_reaped() {
         assert_eq!(state(&fixture, B).0, Status::Scheduled);
         assert_eq!(driver.0.borrow().launches, [key]);
         assert_eq!(download(&app, TRANSCRIPT, &[AUTH]).await.0, StatusCode::OK);
+        metrics(&app).await.json(
+            StatusCode::OK,
+            json!({"counters": {
+                "browser_reaped": 1,
+                "recovery_reaped": 1,
+                "transcript_turns": 1,
+                "unattributed_turns": 1
+            }}),
+        );
+    });
+}
+
+async fn metrics(app: &Router) -> Reply {
+    send(app, "GET", "/v1/metrics", &[AUTH], String::new()).await
+}
+
+#[test]
+fn operational_metrics_and_lifecycle_records_are_private_and_replay_safe() {
+    // Capture stderr from the normal entry points without modifying the service's log sink.
+    const CHILD: &str = "CALLPERCH_OBSERVABILITY_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::operational_metrics_and_lifecycle_records_are_private_and_replay_safe",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = String::from_utf8(output.stderr).unwrap();
+        let expected = [
+            ("capture_claimed", ""),
+            ("browser_started", ""),
+            ("lobby_observed", ""),
+            ("capture_admitted", ""),
+            ("capture_audio_ready", ""),
+            ("capture_ended", " reason=transcription_failed"),
+            ("capture_finalized", " reason=transcription_failed"),
+            ("browser_reaped", " reason=transcription_failed"),
+        ]
+        .map(|(event, reason)| format!("event={event} capture_id={A} run_id=1{reason}"));
+        assert_eq!(log.lines().collect::<Vec<_>>(), expected);
+        return;
+    }
+
+    run(async {
+        let fixture = Fixture::new();
+        let app = scheduled_app(&fixture, true).await;
+        for auth in [&[][..], &["Bearer invalid"][..], &[AUTH, AUTH][..]] {
+            let reply = send(&app, "GET", "/v1/metrics", auth, String::new()).await;
+            assert_eq!(reply.1[header::CACHE_CONTROL], "no-store");
+            reply.reason(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        metrics(&app)
+            .await
+            .json(StatusCode::OK, json!({"counters": {}}));
+
+        let driver = Synthetic::new(&fixture);
+        let mut runner = driver.runner(&fixture);
+        let key = start(&mut runner);
+        capture_audio(&mut runner, key);
+        let attributed = Observation::Turn(TranscriptTurn {
+            turn_id: 2,
+            start_ms: 20,
+            end_ms: 30,
+            text: "private transcript marker".into(),
+            speaker: Some(Speaker {
+                id: "private speaker identifier".into(),
+                display_name: Some("private participant name".into()),
+            }),
+        });
+        let stale = RunKey {
+            run: RunId(key.run.0 + 1),
+            ..key
+        };
+        for (elapsed, event, expected) in [
+            (6, turn(1, 0), EventStatus::Turn(TurnWrite::Inserted)),
+            (7, turn(1, 0), EventStatus::Turn(TurnWrite::Existing)),
+            (8, turn(1, 1), EventStatus::Turn(TurnWrite::Conflict)),
+            (9, attributed, EventStatus::Turn(TurnWrite::Inserted)),
+        ] {
+            assert_eq!(
+                runner.observe(key, at(elapsed, START), event).unwrap(),
+                expected
+            );
+        }
+        let audio_gap = CoverageGap {
+            start_ms: 30,
+            end_ms: 60,
+            reason: CoverageGapReason::AudioDropped,
+        };
+        apply(&mut runner, key, 10, Observation::Gap(audio_gap));
+        apply(&mut runner, key, 11, Observation::Gap(audio_gap));
+        let backend_gap = CoverageGap {
+            start_ms: 60,
+            end_ms: 80,
+            reason: CoverageGapReason::TranscriptionFailed,
+        };
+        assert_eq!(
+            runner
+                .observe(stale, at(12, START), Observation::Gap(backend_gap))
+                .unwrap(),
+            EventStatus::Rejected
+        );
+        apply(&mut runner, key, 12, Observation::Gap(backend_gap));
+        apply(
+            &mut runner,
+            key,
+            13,
+            Observation::End(CaptureEnd::Interrupted(
+                capture_core::Interruption::TranscriptionFailed,
+            )),
+        );
+        apply(&mut runner, key, 30, finish());
+        assert_eq!(
+            runner.observe(key, at(31, START), finish()).unwrap(),
+            EventStatus::Rejected
+        );
+        assert_eq!(runner.poll(|| at(32, START)).unwrap(), Poll::Reaping(key));
+        let mut expected = json!({"counters": {
+            "audio_dropped_ms": 30,
+            "backend_interrupted_runs": 1,
+            "coverage_gap.audio_dropped": 1,
+            "coverage_gap.transcription_failed": 1,
+            "finalization_published": 1,
+            "finalization_latency_ms": 17,
+            "finalization_latency_samples": 1,
+            "transcript_turns": 2,
+            "unattributed_turns": 1
+        }});
+        let reply = metrics(&app).await;
+        assert_eq!(reply.1[header::CACHE_CONTROL], "no-store");
+        reply.json(StatusCode::OK, expected.clone());
+        driver.confirm_reaping();
+        assert_eq!(runner.poll(|| at(33, START)).unwrap(), Poll::Idle);
+        assert_eq!(runner.poll(|| at(34, 5_220_000)).unwrap(), Poll::Idle);
+        assert_eq!(runner.poll(|| at(35, 5_220_001)).unwrap(), Poll::Idle);
+        assert_eq!(
+            runner
+                .observe(key, at(36, 5_220_001), Observation::Gap(audio_gap))
+                .unwrap(),
+            EventStatus::Rejected
+        );
+        expected["counters"]["browser_reaped"] = json!(1);
+        expected["counters"]["admission_window_missed"] = json!(1);
+        drop(runner);
+        drop(app);
+        let reopened = fixture.router(initial, SchedulePolicy::default());
+        metrics(&reopened).await.json(StatusCode::OK, expected);
     });
 }

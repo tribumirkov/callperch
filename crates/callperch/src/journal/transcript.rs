@@ -200,7 +200,7 @@ impl Journal {
                 }
                 CaptureObservation::CaptureEnded { .. } => {}
             }
-            Ok(())
+            Ok(Some(observability::run_event(db, event, capture.reason())?))
         })
     }
 
@@ -236,6 +236,10 @@ impl Journal {
             )?;
             if count > MAX_GAPS {
                 return Err(JournalError::TranscriptLimit);
+            }
+            observability::add(&tx, Counter::CoverageGap(gap.reason), 1)?;
+            if gap.reason == CoverageGapReason::AudioDropped {
+                observability::add(&tx, Counter::AudioDroppedMs, gap.end_ms - gap.start_ms)?;
             }
         }
         tx.commit()?;
@@ -297,6 +301,13 @@ impl Journal {
                 speaker.and_then(|s| s.display_name.as_deref()),
             ],
         )?;
+        observability::add(&tx, Counter::TranscriptTurns, 1)?;
+        if speaker
+            .and_then(|speaker| speaker.display_name.as_ref())
+            .is_none()
+        {
+            observability::add(&tx, Counter::UnattributedTurns, 1)?;
+        }
         tx.commit()?;
         Ok(TurnWrite::Inserted)
     }
@@ -307,6 +318,17 @@ impl Journal {
         run: RunId,
         finalization: Finalize,
         clock: impl FnOnce() -> UtcMillis,
+    ) -> Result<Metadata, JournalError> {
+        self.finalize_observed(id, run, finalization, clock, None)
+    }
+
+    pub(crate) fn finalize_observed(
+        &mut self,
+        id: CaptureId,
+        run: RunId,
+        finalization: Finalize,
+        clock: impl FnOnce() -> UtcMillis,
+        latency: Option<Duration>,
     ) -> Result<Metadata, JournalError> {
         self.update_run(id, run, |db, capture| {
             let text = committed_text(db, id)?;
@@ -328,7 +350,10 @@ impl Journal {
             if capture.result_status() == ResultStatus::Available {
                 start_lease(db, id, clock())?;
             }
-            Ok(())
+            if let Some(latency) = latency {
+                observability::finalization_latency(db, latency)?;
+            }
+            Ok(Some(observability::run_event(db, event, capture.reason())?))
         })
     }
 

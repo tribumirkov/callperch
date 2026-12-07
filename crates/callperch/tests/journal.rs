@@ -104,14 +104,22 @@ fn schema_reopens_and_future_version_is_rejected() {
     let schema: i64 = inspect
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 7);
-    inspect.pragma_update(None, "user_version", 8).unwrap();
+    assert_eq!(schema, 8);
+    inspect.pragma_update(None, "user_version", 9).unwrap();
     assert!(matches!(
         Journal::open(db.path()),
-        Err(JournalError::UnsupportedSchema(8))
+        Err(JournalError::UnsupportedSchema(9))
     ));
-    inspect.pragma_update(None, "user_version", 7).unwrap();
+    inspect
+        .execute_batch("DROP TABLE operational_counters; PRAGMA user_version = 7;")
+        .unwrap();
     assert_eq!(db.open().status(id(1)).unwrap(), status);
+    let counters: i64 = inspect
+        .query_row("SELECT count(*) FROM operational_counters", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(counters, 0);
 }
 
 #[test]

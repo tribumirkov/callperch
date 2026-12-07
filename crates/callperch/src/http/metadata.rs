@@ -3,15 +3,15 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use capture_core::{
-    BrowserStatus, EmptyTranscript, Interruption, JoinFailure, Reason, ResultStatus, Status,
-    schedule::UtcMillis,
-};
+use capture_core::{BrowserStatus, ResultStatus, Status, schedule::UtcMillis};
 use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-use crate::journal::{CaptureId, Metadata};
+use crate::{
+    journal::{CaptureId, Metadata},
+    observability::reason_code,
+};
 
 use super::{ApiError, UNAVAILABLE};
 
@@ -95,39 +95,4 @@ pub(super) fn timestamp(value: UtcMillis) -> Result<String, ApiError> {
         .ok()
         .and_then(|time| time.format(&Rfc3339).ok())
         .ok_or(UNAVAILABLE)
-}
-
-pub(super) fn reason_code(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Join(JoinFailure::TranscriptionConfigurationUnavailable) => {
-            "transcription_configuration_unavailable"
-        }
-        Reason::Join(JoinFailure::TranscriptionUnauthorized) => "transcription_unauthorized",
-        Reason::Join(JoinFailure::TranscriptionQuota) => "transcription_quota",
-        Reason::Join(JoinFailure::TranscriptionPreflightTimeout) => {
-            "transcription_preflight_timeout"
-        }
-        Reason::Join(JoinFailure::TranscriptionUnavailable) => "transcription_unavailable",
-        Reason::Join(JoinFailure::BrowserLaunchFailed) => "browser_launch_failed",
-        Reason::Join(JoinFailure::BrowserLaunchTimeout) => "browser_launch_timeout",
-        Reason::Join(JoinFailure::AdmissionDenied) => "admission_denied",
-        Reason::Join(JoinFailure::PolicyBlocked) => "policy_blocked",
-        Reason::Join(JoinFailure::IdentityChallenge) => "identity_challenge",
-        Reason::Join(JoinFailure::AdmissionTimeout) => "admission_timeout",
-        Reason::Join(JoinFailure::LobbyTimeout) => "lobby_timeout",
-        Reason::AdmissionWindowMissed => "admission_window_missed",
-        Reason::Interrupted(Interruption::HardStop) => "hard_stop",
-        Reason::Interrupted(Interruption::AudioDropped) => "audio_dropped",
-        Reason::Interrupted(Interruption::Removed) => "removed",
-        Reason::Interrupted(Interruption::BrowserInterrupted) => "browser_interrupted",
-        Reason::Interrupted(Interruption::TranscriptionFailed) => "transcription_failed",
-        Reason::Empty(EmptyTranscript::NoIncomingAudio) => "no_incoming_audio",
-        Reason::Empty(EmptyTranscript::SilentCall) => "silent_call",
-        Reason::Empty(EmptyTranscript::NoUsableText) => "no_usable_text",
-        Reason::AudioReadinessTimeout => "audio_readiness_timeout",
-        Reason::CoverageGaps => "coverage_gaps",
-        Reason::FinalizationTimeout => "finalization_timeout",
-        Reason::RestartInterrupted => "restart_interrupted",
-        Reason::Cancelled => "cancelled",
-    }
 }
