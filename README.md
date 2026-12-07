@@ -161,6 +161,38 @@ also accept SIGINT. The service fences active work and drains HTTP within the
 configured shutdown budget and I/O allowance. The sidecar waits for browser
 cleanup within its local limits.
 
+## Capture ID retention
+
+Use a fresh random capture ID for each new request. An accepted ID keeps its
+original schedule and keyed meeting fingerprint for matching retries, including
+after cancellation or transcript expiry. An omitted `join_by` on a retry
+uses the policy saved at acceptance. The ID becomes eligible for retirement at
+`stop_at` plus the greater of 30 days and the original future scheduling horizon.
+Scheduled captures, captures with an active slot, and captures with a live
+transcript lease keep their IDs. After retirement, reads return
+`404 capture_not_found`. The original PUT returns `400 admission_window_missed`,
+even if the current default admission allowance has increased, because any
+resolved deadline is strictly before the original stop time.
+
+A successful DELETE of an unseen ID records a text-free revocation. A PUT for
+that ID returns `409 capture_revoked` while the marker remains. The revocation
+window starts at DELETE and lasts for the greater of 30 days and the configured
+future scheduling horizon plus the maximum admission window. A duplicate
+DELETE renews that protection. A larger current policy also protects revocations
+still present when it takes effect. An already retired ID cannot regain its
+previous protection through a configuration change. Historical revocations
+with unknown creation times start a full window when a sweep first dates them.
+An unrepresentable retirement deadline keeps the marker.
+
+The runtime sweeps at startup and every 60 seconds. Each sweep can retire up
+to 64 accepted IDs and 64 revocations and date up to 64 historical revocations.
+Eligible markers may persist longer while a backlog drains. The journal
+reserves separate capacity for 10,000 accepted IDs and 10,000 unseen-ID
+revocations. At capacity, a new PUT or an unseen-ID DELETE receives
+`429 capacity_exhausted` with `Retry-After` and makes no reservation or
+revocation. Matching retries and DELETEs of known IDs still work. Historical
+rows above a limit are kept until eligible for retirement.
+
 ## Developer checks
 
 Install rustup, Bash, Python 3, and Node.js 26.10.0. The guest DOM fixture

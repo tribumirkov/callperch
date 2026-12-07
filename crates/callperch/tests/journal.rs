@@ -104,13 +104,13 @@ fn schema_reopens_and_future_version_is_rejected() {
     let schema: i64 = inspect
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 6);
-    inspect.pragma_update(None, "user_version", 7).unwrap();
+    assert_eq!(schema, 7);
+    inspect.pragma_update(None, "user_version", 8).unwrap();
     assert!(matches!(
         Journal::open(db.path()),
-        Err(JournalError::UnsupportedSchema(7))
+        Err(JournalError::UnsupportedSchema(8))
     ));
-    inspect.pragma_update(None, "user_version", 6).unwrap();
+    inspect.pragma_update(None, "user_version", 7).unwrap();
     assert_eq!(db.open().status(id(1)).unwrap(), status);
 }
 
@@ -212,14 +212,14 @@ fn delete_before_acceptance_and_after_acceptance_fences_retries() {
     let mut journal = db.open();
     assert_eq!(journal.status(id(1)).unwrap(), None);
     assert_eq!(
-        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        journal.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Revoked
     );
     drop(journal);
     let mut journal = db.open();
     assert_eq!(journal.status(id(1)).unwrap(), Some(Entry::Revoked));
     assert_eq!(
-        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        journal.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Revoked
     );
     assert_eq!(
@@ -230,11 +230,11 @@ fn delete_before_acceptance_and_after_acceptance_fences_retries() {
     );
     accept(&mut journal, 2, 10, 1);
     assert_eq!(
-        journal.delete(id(2), || UtcMillis(0)).unwrap(),
+        journal.delete(id(2), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Cancelled
     );
     assert_eq!(
-        journal.delete(id(2), || UtcMillis(0)).unwrap(),
+        journal.delete(id(2), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::AlreadyTerminal
     );
     let outcome = journal
@@ -357,7 +357,7 @@ fn concurrent_claims_have_one_winner_and_reopen_keeps_the_slot_fenced() {
         Some(Entry::Accepted(claim.metadata))
     );
     assert_eq!(
-        reopened.delete(id(1), || UtcMillis(0)).unwrap(),
+        reopened.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Active(RunId(1))
     );
     assert!(reopened.claim_due(|| UtcMillis(40)).unwrap().is_none());
@@ -370,7 +370,7 @@ fn concurrent_claims_have_one_winner_and_reopen_keeps_the_slot_fenced() {
         Some(Reason::AdmissionWindowMissed)
     );
     assert_eq!(
-        reopened.delete(id(1), || UtcMillis(0)).unwrap(),
+        reopened.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Active(RunId(1))
     );
 }
@@ -451,7 +451,7 @@ fn cancellation_commits_before_cleanup_and_fences_old_events_and_recovery() {
     accept(&mut journal, 2, 40, 2);
     let run = journal.claim_due(|| UtcMillis(10)).unwrap().unwrap().run_id;
     assert_eq!(
-        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        journal.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::Active(run)
     );
     let mut journal = db.open();
@@ -505,7 +505,7 @@ fn terminal_outcome_holds_reservation_until_confirmed_cleanup_and_survives_recov
         .unwrap();
     let failure = Some(Reason::Join(JoinFailure::LobbyTimeout));
     assert_eq!(
-        journal.delete(id(1), || UtcMillis(0)).unwrap(),
+        journal.delete(id(1), || UtcMillis(0), POLICY).unwrap(),
         DeleteOutcome::AlreadyTerminal
     );
     let mut journal = db.open();
@@ -786,7 +786,7 @@ fn delete_and_publication_follow_commit_order() {
 
         if delete_first {
             assert_eq!(
-                deleter.delete(id(1), || UtcMillis(25)).unwrap(),
+                deleter.delete(id(1), || UtcMillis(25), POLICY).unwrap(),
                 DeleteOutcome::Active(run)
             );
             assert!(matches!(
@@ -802,7 +802,7 @@ fn delete_and_publication_follow_commit_order() {
                 .finalize(id(1), run, PUBLISH, || UtcMillis(25))
                 .unwrap();
             assert_eq!(
-                deleter.delete(id(1), || UtcMillis(25)).unwrap(),
+                deleter.delete(id(1), || UtcMillis(25), POLICY).unwrap(),
                 DeleteOutcome::AlreadyTerminal
             );
         }
@@ -949,7 +949,7 @@ fn retries_and_deletes_at_the_deadline_keep_an_expired_result() {
             assert_eq!(retry.capture.result_status(), ResultStatus::Expired);
         }
         assert_eq!(
-            journal.delete(id(1), deadline).unwrap(),
+            journal.delete(id(1), deadline, POLICY).unwrap(),
             DeleteOutcome::AlreadyTerminal
         );
         assert_eq!(capture(&journal, 1).result_status(), ResultStatus::Expired);
@@ -1115,5 +1115,206 @@ fn protected_link_survives_reopen_and_fences_changed_retries() {
     assert_eq!(
         codec.open(claim.metadata.id, &claim.sealed_link).unwrap(),
         link
+    );
+}
+
+const RETRY_WINDOW: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+#[test]
+fn retirement_waits_for_queue_slot_and_result_lease() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let run = start_capture(&mut journal);
+    accept(&mut journal, 2, 100, 2);
+    journal.write_turn(id(1), run, &turn(1, 0, 2)).unwrap();
+
+    let late = || UtcMillis(RETRY_WINDOW + 120);
+    assert_eq!(journal.sweep_ids(late, POLICY).unwrap(), 0);
+    assert_eq!(journal.active_capture().unwrap().unwrap().id, id(1));
+    assert!(matches!(
+        journal.status(id(2)).unwrap(),
+        Some(Entry::Accepted(_))
+    ));
+    assert_eq!(journal.mark_missed(late()).unwrap(), 1);
+    assert_eq!(journal.sweep_ids(late, POLICY).unwrap(), 1);
+    assert!(journal.status(id(2)).unwrap().is_none());
+
+    journal.recover_reaped(id(1), run, late).unwrap();
+    let expires = RETRY_WINDOW + 120 + 86_400_000;
+    assert_eq!(
+        journal
+            .sweep_ids(|| UtcMillis(expires - 1), POLICY)
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        journal
+            .read_transcript(id(1), || UtcMillis(expires - 1))
+            .unwrap(),
+        TranscriptRead::Available(_)
+    ));
+    assert_eq!(journal.sweep_expired(|| UtcMillis(expires)).unwrap(), 1);
+    assert_eq!(journal.sweep_ids(|| UtcMillis(expires), POLICY).unwrap(), 1);
+    assert_eq!(
+        journal
+            .read_transcript(id(1), || UtcMillis(expires))
+            .unwrap(),
+        TranscriptRead::Unknown
+    );
+}
+
+#[test]
+fn revoke_covers_latest_admission_and_respects_policy_changes() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let wide = SchedulePolicy {
+        future_horizon_ms: RETRY_WINDOW + 1_000,
+        ..POLICY
+    };
+    for n in [1, 2] {
+        let policy = if n == 1 { wide } else { POLICY };
+        assert_eq!(
+            journal.delete(id(n), || UtcMillis(0), policy).unwrap(),
+            DeleteOutcome::Revoked
+        );
+    }
+    drop(journal);
+    let mut journal = db.open();
+    let mut latest = booking(1, wide.future_horizon_ms);
+    latest.schedule.join_by = Some(UtcMillis(wide.future_horizon_ms + wide.max_admission_ms));
+    let before = || UtcMillis(wide.future_horizon_ms + wide.max_admission_ms - 1);
+    let deadline = || UtcMillis(before().0 + 1);
+
+    // A reduced configuration cannot shorten the original wide promise.
+    assert_eq!(
+        journal
+            .sweep_ids(|| UtcMillis(RETRY_WINDOW), POLICY)
+            .unwrap(),
+        1
+    );
+    assert_eq!(journal.status(id(1)).unwrap(), Some(Entry::Revoked));
+    // A wider configuration protects revokes still present at the switch.
+    journal.delete(id(2), || UtcMillis(0), POLICY).unwrap();
+    assert_eq!(journal.sweep_ids(before, wide).unwrap(), 0);
+    assert_eq!(
+        journal.book(latest, before, wide, 1).unwrap(),
+        BookOutcome::CaptureRevoked
+    );
+
+    // Duplicate DELETE renews the guarantee and survives a concurrent sweep order.
+    journal.delete(id(2), before, wide).unwrap();
+    assert_eq!(journal.sweep_ids(deadline, wide).unwrap(), 1);
+    assert_eq!(journal.status(id(2)).unwrap(), Some(Entry::Revoked));
+    let mut latest = booking(1, wide.future_horizon_ms);
+    latest.schedule.join_by = Some(deadline());
+    assert_eq!(
+        journal.book(latest, deadline, wide, 1).unwrap(),
+        BookOutcome::InvalidSchedule(ScheduleError::AdmissionExpired)
+    );
+}
+
+#[test]
+fn historical_revocations_get_a_full_window_in_bounded_batches() {
+    let db = FileDb::new();
+    let legacy = rusqlite::Connection::open(db.path()).unwrap();
+    legacy
+        .execute_batch(include_str!("../src/journal/v1.sql"))
+        .unwrap();
+    for n in 1..=65 {
+        legacy
+            .execute(
+                "INSERT INTO captures (id, state) VALUES (?1, 'revoked')",
+                [id(n).0],
+            )
+            .unwrap();
+    }
+    drop(legacy);
+
+    let mut journal = db.open();
+    let startup = 10 * RETRY_WINDOW;
+    assert_eq!(journal.sweep_ids(|| UtcMillis(startup), POLICY).unwrap(), 0);
+    assert_eq!(
+        journal
+            .sweep_ids(|| UtcMillis(startup + RETRY_WINDOW - 1), POLICY)
+            .unwrap(),
+        0
+    );
+    assert_eq!(journal.status(id(65)).unwrap(), Some(Entry::Revoked));
+    assert_eq!(
+        journal
+            .sweep_ids(|| UtcMillis(startup + RETRY_WINDOW), POLICY)
+            .unwrap(),
+        64
+    );
+    assert_eq!(journal.status(id(65)).unwrap(), Some(Entry::Revoked));
+    assert_eq!(
+        journal
+            .sweep_ids(|| UtcMillis(startup + 2 * RETRY_WINDOW), POLICY)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn retirement_overflow_keeps_the_marker() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let near_max = || UtcMillis(i64::MAX - 100);
+    let max = || UtcMillis(i64::MAX);
+    let policy = SchedulePolicy {
+        future_horizon_ms: i64::MAX,
+        max_admission_ms: i64::MAX,
+        ..POLICY
+    };
+    assert!(matches!(
+        journal
+            .book(booking(1, near_max().0), near_max, policy, 1)
+            .unwrap(),
+        BookOutcome::Accepted(_)
+    ));
+    journal.delete(id(1), near_max, policy).unwrap();
+    journal.delete(id(2), near_max, policy).unwrap();
+    journal.delete(id(2), max, POLICY).unwrap();
+    journal
+        .delete(id(3), || UtcMillis(i64::MIN), policy)
+        .unwrap();
+    assert_eq!(journal.sweep_ids(|| UtcMillis(-1), policy).unwrap(), 0);
+    assert_eq!(journal.sweep_ids(max, policy).unwrap(), 1);
+    assert!(matches!(
+        journal.status(id(1)).unwrap(),
+        Some(Entry::Accepted(_))
+    ));
+    assert_eq!(journal.status(id(2)).unwrap(), Some(Entry::Revoked));
+}
+
+#[test]
+fn accepted_retention_uses_the_original_larger_horizon_after_a_policy_reduction() {
+    let db = FileDb::new();
+    let mut journal = db.open();
+    let wide = SchedulePolicy {
+        future_horizon_ms: RETRY_WINDOW + 1_000,
+        ..POLICY
+    };
+    assert!(matches!(
+        journal
+            .book(booking(1, 10), || UtcMillis(0), wide, 1)
+            .unwrap(),
+        BookOutcome::Accepted(_)
+    ));
+    journal.delete(id(1), || UtcMillis(0), wide).unwrap();
+    drop(journal);
+
+    let mut journal = db.open();
+    let before = || UtcMillis(30 + wide.future_horizon_ms - 1);
+    assert_eq!(journal.sweep_ids(before, POLICY).unwrap(), 0);
+    assert!(matches!(
+        journal.book(booking(1, 10), before, POLICY, 1).unwrap(),
+        BookOutcome::Existing(_)
+    ));
+    let due = || UtcMillis(before().0 + 1);
+    assert_eq!(journal.sweep_ids(due, POLICY).unwrap(), 1);
+    assert_eq!(
+        journal.book(booking(1, 10), due, POLICY, 1).unwrap(),
+        BookOutcome::InvalidSchedule(ScheduleError::AdmissionExpired)
     );
 }

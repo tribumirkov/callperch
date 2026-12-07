@@ -359,15 +359,19 @@ async fn schedule(
         BookOutcome::CaptureConflict => Err(ApiError(StatusCode::CONFLICT, "capture_conflict")),
         BookOutcome::CaptureRevoked => Err(ApiError(StatusCode::CONFLICT, "capture_revoked")),
         BookOutcome::ScheduleConflict => Err(ApiError(StatusCode::CONFLICT, "schedule_conflict")),
-        BookOutcome::CapacityExhausted => Ok((
-            [(
-                header::RETRY_AFTER,
-                api.0.policy.capacity_retry_after.to_string(),
-            )],
-            ApiError(StatusCode::TOO_MANY_REQUESTS, "capacity_exhausted"),
-        )
-            .into_response()),
+        BookOutcome::CapacityExhausted => Ok(capacity_exhausted(&api)),
     }
+}
+
+fn capacity_exhausted(api: &Api) -> Response {
+    (
+        [(
+            header::RETRY_AFTER,
+            api.0.policy.capacity_retry_after.to_string(),
+        )],
+        ApiError(StatusCode::TOO_MANY_REQUESTS, "capacity_exhausted"),
+    )
+        .into_response()
 }
 
 async fn status(State(api): State<Api>, path: CapturePath) -> Result<Response, ApiError> {
@@ -382,15 +386,17 @@ async fn status(State(api): State<Api>, path: CapturePath) -> Result<Response, A
     }
 }
 
-async fn cancel(State(api): State<Api>, path: CapturePath) -> Result<StatusCode, ApiError> {
+async fn cancel(State(api): State<Api>, path: CapturePath) -> Result<Response, ApiError> {
     let id = capture_id(path)?;
+    let policy = api.0.policy.schedule;
     let outcome = api
-        .journal(move |journal, clock| journal.delete(id, clock))
+        .journal(move |journal, clock| journal.delete(id, clock, policy))
         .await?;
     Ok(match outcome {
-        DeleteOutcome::Active(_) => StatusCode::ACCEPTED,
+        DeleteOutcome::Active(_) => StatusCode::ACCEPTED.into_response(),
+        DeleteOutcome::CapacityExhausted => capacity_exhausted(&api),
         DeleteOutcome::Cancelled | DeleteOutcome::Revoked | DeleteOutcome::AlreadyTerminal => {
-            StatusCode::NO_CONTENT
+            StatusCode::NO_CONTENT.into_response()
         }
     })
 }

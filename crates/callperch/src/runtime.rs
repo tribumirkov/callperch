@@ -8,7 +8,7 @@ use std::{
 };
 
 use axum::Router;
-use capture_core::schedule::UtcMillis;
+use capture_core::schedule::{SchedulePolicy, UtcMillis};
 use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
@@ -109,6 +109,7 @@ pub struct Service<S> {
     epoch: Instant,
     events: mpsc::Receiver<SupervisorEvent>,
     shutdown_budget: Duration,
+    schedule_policy: SchedulePolicy,
 }
 
 impl<S: Supervisor + Send + 'static> Service<S> {
@@ -126,6 +127,7 @@ impl<S: Supervisor + Send + 'static> Service<S> {
         let runner_readiness = readiness.clone();
         let (sender, events) = mpsc::channel(OBSERVATION_CAPACITY);
         let epoch = Instant::now();
+        let schedule_policy = config.scheduling_policy().schedule;
         let (router, runner, shutdown_budget) = spawn_blocking(move || {
             let runner_journal = config.open_journal()?;
             let http_journal = config.open_journal()?;
@@ -151,6 +153,7 @@ impl<S: Supervisor + Send + 'static> Service<S> {
             epoch,
             events,
             shutdown_budget,
+            schedule_policy,
         })
     }
 
@@ -170,6 +173,7 @@ impl<S: Supervisor + Send + 'static> Service<S> {
             epoch,
             events,
             shutdown_budget,
+            schedule_policy,
         } = self;
         let (stop, signal) = watch::channel(None);
         let listener = drain::DrainListener {
@@ -183,7 +187,14 @@ impl<S: Supervisor + Send + 'static> Service<S> {
         thread::Builder::new()
             .name("callperch-runner".into())
             .spawn(move || {
-                let result = run_actor(runner, epoch, events, signal, shutdown_budget);
+                let result = run_actor(
+                    runner,
+                    epoch,
+                    events,
+                    signal,
+                    shutdown_budget,
+                    schedule_policy,
+                );
                 let _ = finished.send(result);
             })
             .map_err(RuntimeError::ActorStart)?;
@@ -263,6 +274,7 @@ fn run_actor(
     mut events: mpsc::Receiver<SupervisorEvent>,
     stop: watch::Receiver<Option<Duration>>,
     shutdown_budget: Duration,
+    schedule_policy: SchedulePolicy,
 ) -> Result<(), RunnerError> {
     let clock = || Now {
         utc: utc_now(),
@@ -274,7 +286,7 @@ fn run_actor(
     while running() {
         let elapsed = epoch.elapsed();
         if elapsed >= next_sweep {
-            runner.sweep_expired(utc_now)?;
+            runner.sweep_expired(utc_now, schedule_policy)?;
             next_sweep = elapsed.saturating_add(SWEEP_INTERVAL);
         }
         runner.poll_while(clock, running)?;

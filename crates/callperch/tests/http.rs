@@ -825,9 +825,16 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
         // Keep the checkpoint, payload and lease in their v4 layout.
         let db = rusqlite::Connection::open(&f.db).unwrap();
         db.execute_batch(
-            "DROP TABLE transcript_gaps;
+            "DROP INDEX captures_retire_accepted;
+             DROP INDEX captures_retire_revoked;
+             DROP INDEX captures_unknown_revoke;
+             DROP INDEX captures_accepted_ids;
+             ALTER TABLE captures DROP COLUMN accepted_retire_at;
+             ALTER TABLE captures DROP COLUMN revoke_retire_at;
+             ALTER TABLE captures DROP COLUMN revoked_at;
              ALTER TABLE captures DROP COLUMN stt_revision;
              ALTER TABLE captures DROP COLUMN stt_model;
+             DROP TABLE transcript_gaps;
              ALTER TABLE captures DROP COLUMN transcript_finalized_at;
              ALTER TABLE captures DROP COLUMN capture_ended_at;
              ALTER TABLE captures DROP COLUMN capture_started_at;
@@ -843,6 +850,9 @@ fn v4_transcript_migrates_with_original_expiry_and_missing_observations() {
             .json(StatusCode::OK, expected);
     });
 }
+
+#[path = "http/retention.rs"]
+mod retention;
 
 #[path = "http/runner.rs"]
 mod runner;

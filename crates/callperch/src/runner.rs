@@ -418,11 +418,13 @@ impl<S: Supervisor> Runner<S> {
 
     pub(crate) fn sweep_expired(
         &mut self,
-        clock: impl FnOnce() -> UtcMillis,
+        clock: impl Fn() -> UtcMillis,
+        policy: capture_core::schedule::SchedulePolicy,
     ) -> Result<(), RunnerError> {
         let result = self
             .journal
-            .sweep_expired(clock)
+            .sweep_expired(&clock)
+            .and_then(|_| self.journal.sweep_ids(clock, policy))
             .map(|_| ())
             .map_err(Into::into);
         self.finish_step(result)
