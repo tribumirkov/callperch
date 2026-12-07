@@ -153,6 +153,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tracing",
+ "url",
  "uuid",
 ]
 

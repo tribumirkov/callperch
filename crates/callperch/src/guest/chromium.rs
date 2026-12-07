@@ -33,13 +33,14 @@ use tokio::{
 use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
 mod audio;
+mod teams;
 
 #[cfg(all(test, unix))]
 pub(crate) use audio::FrameSpeaker;
 pub use audio::{AudioBatch, AudioFrame, PCM_SAMPLE_RATE};
 
 use super::{
-    Action, Decision, Failure, Node, Progress, Role, Snapshot, decide, validate_navigation,
+    Action, Decision, Failure, Node, Progress, Role, Snapshot, decide_surface, validate_navigation,
 };
 use crate::meeting_link::MeetingLink;
 
@@ -47,12 +48,17 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const DOCUMENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SCRIPT: &str = include_str!("chromium/guest.js");
 const DOCUMENT_READY: &str = "function () { return location.href !== 'about:blank' && document.body !== null && document.readyState !== 'loading'; }";
+const WAITING: Step = Step {
+    decision: Decision::Wait,
+    dispatched: None,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageError {
     InvalidEndpoint,
     Timeout,
     SessionLost,
+    DocumentReplaced,
     NavigationFailed,
     InvalidEvidence,
     AudioUnavailable,
@@ -73,6 +79,7 @@ pub struct ChromiumGuest {
     progress: Progress,
     pending: Option<Action>,
     audio: Option<audio::Audio>,
+    teams_handoff: Option<teams::Handoff>,
 }
 
 struct Session {
@@ -120,6 +127,7 @@ impl ChromiumGuest {
         let mut target = CreateTargetParams::new("about:blank");
         target.browser_context_id = Some(context);
         let page = command(browser.new_page(target)).await?;
+        let teams_handoff = teams::Handoff::new(&meeting);
         let mut key = [0; 32];
         SystemRandom::new()
             .fill(&mut key)
@@ -130,11 +138,12 @@ impl ChromiumGuest {
             .collect::<String>();
         let path = meeting.as_str().split('?').next().expect("validated URL");
         let source = format!(
-            "{}({}, {}, {});",
+            "{}({}, {}, {}, {});",
             include_str!("chromium/audio.js").trim_end(),
             json!(path),
             json!(audio_key),
             json!(include_str!("chromium/audio-worklet.js")),
+            json!(teams_handoff.as_ref().map(teams::Handoff::passcode)),
         );
         command(page.execute(AddScriptToEvaluateOnNewDocumentParams::new(source))).await?;
         let navigation = command(page.execute(NavigateParams::new(meeting.as_str())))
@@ -157,6 +166,7 @@ impl ChromiumGuest {
             progress: Progress::Preparing,
             pending: None,
             audio: None,
+            teams_handoff,
         })
     }
 
@@ -196,6 +206,55 @@ impl ChromiumGuest {
     }
 
     async fn step_inner(&mut self, session: &Session) -> Result<Step, PageError> {
+        let teams_preparing = self.teams_handoff.is_some() && self.progress == Progress::Preparing;
+        // A provider redirect may replace a document between read-only CDP
+        // commands. The next step can obtain a fresh observation. An error
+        // during a mutation still ends the session.
+        let context = match isolated_world(session).await {
+            Err(PageError::DocumentReplaced) if teams_preparing => return Ok(WAITING),
+            result => result?,
+        };
+        let original = self
+            .meeting
+            .as_str()
+            .split('?')
+            .next()
+            .expect("validated URL");
+        let mut path = original;
+        let mut teams_url = None;
+        if let Some(handoff) = &mut self.teams_handoff {
+            let location = match call_function(
+                session,
+                context,
+                "function () { return location.href; }",
+                [],
+            )
+            .await
+            {
+                Err(PageError::DocumentReplaced) if teams_preparing => return Ok(WAITING),
+                result => result?,
+            };
+            let url = location.as_str().ok_or(PageError::InvalidEvidence)?;
+            match handoff.route(&self.meeting, url) {
+                Ok(teams::Route::Handoff) if teams_preparing => return Ok(WAITING),
+                Ok(teams::Route::Light) => path = teams::LIGHT_URL,
+                Ok(teams::Route::Original) => {}
+                Ok(teams::Route::Handoff) => {
+                    return Ok(Step {
+                        decision: Decision::Fail(Failure::UnsupportedNavigation),
+                        dispatched: None,
+                    });
+                }
+                Err(failure) => {
+                    return Ok(Step {
+                        decision: Decision::Fail(failure),
+                        dispatched: None,
+                    });
+                }
+            }
+            teams_url = Some(location);
+        }
+
         // Bind the controller to the document before collecting admission
         // evidence. A cross-document navigation invalidates the CDP object.
         let control = if self.progress == Progress::EntrySubmitted {
@@ -209,17 +268,28 @@ impl ChromiumGuest {
         } else {
             None
         };
-        let context = isolated_world(session).await?;
-        let path = self
-            .meeting
-            .as_str()
-            .split('?')
-            .next()
-            .expect("validated URL");
-        let observation = evaluate(session, context, [json!(path)]).await?;
+        let observation = match evaluate(session, context, [json!(path)]).await {
+            Err(PageError::DocumentReplaced) if teams_preparing => return Ok(WAITING),
+            result => result?,
+        };
         let evidence: Evidence =
             Evidence::deserialize(&observation).map_err(|_| PageError::InvalidEvidence)?;
-        let decision = evidence.decide(&self.meeting, &self.name, self.progress)?;
+        let decision = if let Some(url) = teams_url {
+            if url.as_str() != Some(&evidence.url) {
+                return Ok(Step {
+                    decision: Decision::Fail(Failure::UnsupportedNavigation),
+                    dispatched: None,
+                });
+            }
+            evidence.decide_on_surface(
+                &self.meeting,
+                &self.name,
+                self.progress,
+                path == teams::LIGHT_URL,
+            )?
+        } else {
+            evidence.decide(&self.meeting, &self.name, self.progress)?
+        };
         let mut step = Step {
             decision,
             dispatched: None,
@@ -230,6 +300,7 @@ impl ChromiumGuest {
         {
             let action = match target.action {
                 Action::ContinueInBrowser => "continue",
+                Action::ContinueWithoutDevices => "decline_devices",
                 Action::SetName => "name",
                 Action::TurnCameraOff | Action::TurnMicrophoneOff => "device",
                 Action::SubmitEntry => "submit",
@@ -305,7 +376,7 @@ async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
             match probe().await {
                 Ok(true) => return Ok(()),
                 // Navigation can replace the execution context while it loads.
-                Ok(false) | Err(PageError::SessionLost) => sleep(DOCUMENT_POLL_INTERVAL).await,
+                Ok(false) | Err(PageError::DocumentReplaced) => sleep(DOCUMENT_POLL_INTERVAL).await,
                 Err(error) => return Err(error),
             }
         }
@@ -349,6 +420,11 @@ async fn command<T>(future: impl Future<Output = Result<T, CdpError>>) -> Result
     .map_err(|_| PageError::Timeout)?
     .map_err(|error| match error {
         CdpError::Timeout => PageError::Timeout,
+        CdpError::Chrome(error)
+            if error.code == -32000 && error.message == "Cannot find context with specified id" =>
+        {
+            PageError::DocumentReplaced
+        }
         _ => PageError::SessionLost,
     })
 }
@@ -464,6 +540,16 @@ impl Evidence {
         if let Err(failure) = validate_navigation(meeting, &self.url) {
             return Ok(Decision::Fail(failure));
         }
+        self.decide_on_surface(meeting, name, progress, false)
+    }
+
+    fn decide_on_surface(
+        &self,
+        meeting: &MeetingLink,
+        name: &str,
+        progress: Progress,
+        allow_locked_devices: bool,
+    ) -> Result<Decision, PageError> {
         let nodes: Vec<_> = self
             .nodes
             .as_ref()
@@ -484,7 +570,7 @@ impl Evidence {
             })
             .collect();
         let snapshot = Snapshot::new(&self.url, &nodes).map_err(|_| PageError::InvalidEvidence)?;
-        let decision = decide(meeting, name, progress, &snapshot);
+        let decision = decide_surface(meeting, name, progress, &snapshot, allow_locked_devices);
         // Unrecognized projected controls/messages are incomplete evidence. Preserve
         // typed policy failures such as identity required and admission denied.
         if !matches!(decision, Decision::Fail(_)) {

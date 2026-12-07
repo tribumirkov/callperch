@@ -6,17 +6,31 @@ function (path, index, action, name, expected) {
     // separate paths for guest controls and in-call chrome.
     const provider = new URL(path);
     const teams = provider.hostname === "teams.microsoft.com";
+    const lightTeams = teams && provider.pathname === "/light-meetings/launch";
     const field = teams ? "Enter name" : "Your name";
+    const namePlaceholder = lightTeams ? "Type your name" : field;
     const camera = ["Turn on camera", "Turn off camera"];
     const microphone = ["Turn on microphone", "Turn off microphone"];
+    const declineDevices = "Continue without audio or video";
     const buttons = teams ? ["Continue on this browser", "Join now"] :
         ["Ask to join", ...camera, ...microphone];
     const encoder = new TextEncoder();
     const pending = globalThis.callperchGuestObservation;
     delete globalThis.callperchGuestObservation;
 
+    function lightDevice(element) {
+        return lightTeams && element instanceof HTMLInputElement && element.type === "checkbox" &&
+            element.getAttribute("role") === "switch" &&
+            ["toggle-video", "toggle-mute"].includes(element.getAttribute("data-tid"));
+    }
+
     function visible(element) {
-        if (!element.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true})) {
+        const visibility = {opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true};
+        // Fluent renders the semantic switch as a transparent input over its
+        // visible widget. The input and its surrounding widget must exist.
+        const transparentSwitch = lightDevice(element);
+        if (!element.checkVisibility({...visibility, opacityProperty: !transparentSwitch}) ||
+            (transparentSwitch && !element.parentElement?.checkVisibility(visibility))) {
             return false;
         }
         for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
@@ -29,20 +43,21 @@ function (path, index, action, name, expected) {
             rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
     }
 
-    function actionable(element) {
-        if (element.matches(":disabled") || element.readOnly ||
-            element.closest('[aria-disabled="true"]')) {
-            return false;
-        }
+    function hitTarget(element) {
         const rect = element.getBoundingClientRect();
         const x = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
         const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
         return element.contains(document.elementFromPoint(x, y));
     }
 
+    function actionable(element) {
+        return !element.matches(":disabled") && !element.readOnly &&
+            !element.closest('[aria-disabled="true"]') && hitTarget(element);
+    }
+
     // Limit both tree walks and the amount of button text read. No full-page
     // queries, computed accessible names, or reads of general page text.
-    function walk(parent, visit) {
+    function walk(parent, visit, maxDepth = 10) {
         const queue = [[parent, 0]];
         let remaining = 512;
         for (let i = 0; i < queue.length; i++) {
@@ -50,7 +65,7 @@ function (path, index, action, name, expected) {
             if (element !== parent && (!visible(element) || element.hasAttribute("contenteditable") ||
                 element.hasAttribute("aria-live") || !visit(element))) continue;
             const children = element.children;
-            if (children.length > remaining || (depth === 10 && children.length)) return false;
+            if (children.length > remaining || (depth === maxDepth && children.length)) return false;
             remaining -= children.length;
             for (const child of children) queue.push([child, depth + 1]);
         }
@@ -90,16 +105,17 @@ function (path, index, action, name, expected) {
 
     function describe(element) {
         const aria = element.getAttribute("aria-label");
+        const placeholder = element.getAttribute("placeholder");
         const role = element.getAttribute("role");
         const tid = element.getAttribute("data-tid");
         const state = element.getAttribute("aria-checked");
         const pressed = element.hasAttribute("aria-pressed");
         let node;
         if (element instanceof HTMLInputElement && element.type === "text" &&
-            [aria, element.getAttribute("placeholder")].includes(field)) {
-            const placeholder = element.getAttribute("placeholder");
-            if (![null, "textbox"].includes(role) || (aria !== null && aria !== field) ||
-                (placeholder !== null && placeholder !== field) ||
+            (!lightTeams || tid === "prejoin-display-name-input") &&
+            [aria, placeholder].includes(namePlaceholder)) {
+            if (![null, "textbox"].includes(role) || (aria !== null && (lightTeams || aria !== field)) ||
+                (placeholder !== null && placeholder !== namePlaceholder) ||
                 element.value.length > 256 || encoder.encode(element.value).length > 256) return false;
             node = {role: "textbox", label: field, value: element.value};
         } else if (teams && ["toggle-video", "toggle-mute"].includes(tid)) {
@@ -107,10 +123,11 @@ function (path, index, action, name, expected) {
             if ((aria !== null && aria !== label) || pressed) return false;
             let checked;
             if (element instanceof HTMLInputElement && element.type === "checkbox" &&
-                [null, "checkbox", "switch"].includes(role) && !element.indeterminate) {
+                (lightTeams ? role === "switch" : [null, "checkbox", "switch"].includes(role)) &&
+                !element.indeterminate) {
                 checked = element.checked;
                 if (state !== null && state !== String(checked)) return false;
-            } else if (element instanceof HTMLButtonElement && element.type === "button" &&
+            } else if (!lightTeams && element instanceof HTMLButtonElement && element.type === "button" &&
                 role === "switch" && ["true", "false"].includes(state)) {
                 checked = state === "true";
             } else {
@@ -118,6 +135,7 @@ function (path, index, action, name, expected) {
             }
             node = {role: "switch", label, checked};
         } else {
+            if (lightTeams && (aria !== "Join now" || element.type !== "button")) return false;
             const label = buttonLabel(element);
             if (!buttons.includes(label)) return null;
             if (teams && tid !== (label === buttons[0] ? "joinOnWeb" : "prejoin-join-button")) {
@@ -134,6 +152,118 @@ function (path, index, action, name, expected) {
         }
         if (element.hasAttribute("aria-labelledby")) return false;
         return {value: null, checked: null, ...node, enabled: actionable(element)};
+    }
+
+    function teamsRegion(element, tid) {
+        return element.tagName === "DIV" && element.getAttribute("role") === "region" &&
+            element.getAttribute("data-tid") === tid;
+    }
+
+    function permissionDialog(element) {
+        return element.tagName === "DIV" && element.getAttribute("role") === "alertdialog" &&
+            element.getAttribute("aria-modal") === "true" &&
+            element.getAttribute("data-tid") === "get-user-media-wrapper";
+    }
+
+    function collectPermission(evidence, root) {
+        const elements = [];
+        const complete = walk(root, element => {
+            if (buttonLabel(element) !== declineDevices) return wrapper(element);
+            if (element.type === "button") elements.push(element);
+            return false;
+        });
+        if (!complete || elements.length !== 1) return {evidence};
+        const [button] = elements;
+        evidence.nodes = [{
+            role: "button", label: declineDevices, value: null, checked: null,
+            enabled: actionable(button),
+        }];
+        return {evidence, root, elements};
+    }
+
+    function collectLightTeams(evidence) {
+        const roots = [];
+        const dialogs = [];
+        const lobbies = [];
+        if (!walk(document.body, element => {
+            if (permissionDialog(element)) {
+                dialogs.push(element);
+                return false;
+            }
+            if (teamsRegion(element, "calling-lobby-screen")) {
+                lobbies.push(element);
+                return false;
+            }
+            if (!teamsRegion(element, "calling-prejoin-screen")) return wrapper(element);
+            roots.push(element);
+            return false;
+        }) || dialogs.length > 1 || roots.length > 1 || lobbies.length > 1) return {evidence};
+        if (lobbies.length) {
+            if (roots.length || dialogs.length) return {evidence};
+            evidence.nodes = [{
+                role: "status", label: "Someone in the meeting should let you in soon",
+                enabled: false, value: null, checked: null,
+            }];
+            return {evidence};
+        }
+        if (dialogs.length === 1) return collectPermission(evidence, dialogs[0]);
+        const [root] = roots;
+        if (!root) return null;
+
+        const controlScopes = new Map([
+            ["prejoin-display-name-input", "form"],
+            ["toggle-video", "video"],
+            ["toggle-mute", "audio"],
+            ["prejoin-join-button", "form"],
+        ]);
+        const scopes = new Map([[root, "form"]]);
+        const groups = new Set();
+        const controls = new Map();
+        let valid = true;
+        // Teams nests the media regions and their groups inside the prejoin.
+        // The deeper walk is still limited to this owner and these scopes.
+        const complete = walk(root, element => {
+            if (teamsRegion(element, "calling-prejoin-screen")) {
+                valid = false;
+                return false;
+            }
+            const scope = scopes.get(element.parentElement);
+            const role = element.getAttribute("role");
+            const aria = element.getAttribute("aria-label");
+            const tid = element.getAttribute("data-tid");
+            if (scope === "form" && role === "region") {
+                scopes.set(element, "region");
+                return true;
+            }
+            if (scope === "region" && !element.hasAttribute("aria-labelledby")) {
+                const group = role === "toolbar" && aria === "Video options" ? "video" :
+                    role === "radiogroup" && aria === "Audio options" ? "audio" : null;
+                if (group) {
+                    if (groups.has(group)) valid = false;
+                    groups.add(group);
+                    scopes.set(element, group);
+                    return true;
+                }
+            }
+            if (controlScopes.get(tid) === scope) {
+                const node = describe(element);
+                if (!node || controls.has(tid)) valid = false;
+                else controls.set(tid, {element, node});
+                return false;
+            }
+            if (!wrapper(element)) return false;
+            scopes.set(element, scope);
+            return true;
+        }, 14);
+        if (!complete || !valid) return {evidence};
+
+        const matches = [...controlScopes.keys()].map(tid => controls.get(tid)).filter(Boolean);
+        evidence.nodes = matches.map(({node}) => node);
+        const canSubmit = matches.length === controlScopes.size && matches.every(({element, node}) => {
+            if (node.role !== "switch") return node.enabled;
+            return node.checked === false && (node.enabled || (element.disabled && hitTarget(element)));
+        });
+        return {evidence, root, elements: matches.map(({element}) => element), canSubmit};
     }
 
     function roomControls(toolbar) {
@@ -168,6 +298,10 @@ function (path, index, action, name, expected) {
             url.split("?", 1)[0] !== path || !document.body ||
             document.visibilityState !== "visible") {
             return {evidence};
+        }
+        if (lightTeams) {
+            const light = collectLightTeams(evidence);
+            if (light) return light;
         }
 
         const roots = [];
@@ -247,6 +381,14 @@ function (path, index, action, name, expected) {
     }
     const target = current.elements[index];
     if (!target || !current.evidence.nodes[index].enabled) return false;
+    if (lightTeams && action === "submit" &&
+        (!current.canSubmit || current.evidence.nodes[index].label !== "Join now")) {
+        return false;
+    }
+    if (action === "decline_devices" &&
+        (!lightTeams || !permissionDialog(current.root) || buttonLabel(target) !== declineDevices)) {
+        return false;
+    }
     if (action === "name" && target instanceof HTMLInputElement) {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(target, name);
         target.dispatchEvent(new Event("input", {bubbles: true}));
@@ -256,7 +398,7 @@ function (path, index, action, name, expected) {
         target.click();
         return true;
     }
-    if (["continue", "device", "submit"].includes(action) && target instanceof HTMLButtonElement) {
+    if (["continue", "decline_devices", "device", "submit"].includes(action) && target instanceof HTMLButtonElement) {
         target.click();
         return true;
     }
