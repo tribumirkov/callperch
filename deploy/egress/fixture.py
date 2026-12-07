@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Exercise the actual policies in an offline, disposable Linux namespace."""
 
+import errno
 import json
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 
 
 HERE = Path(__file__).resolve().parent
 PORTS = (53, 3478, 8443)
+UPLINK_MTU = 1280
 NAMESPACES = ("browser", "router", "public", "neighbor")
 INSTALL = [
     sys.executable, str(HERE / "install.py"),
@@ -82,16 +85,40 @@ def probe(address, port, transport):
         return False
 
 
-def expect(allowed, address, port=8443, transport="tcp"):
-    result = ns(
+def browser_probe(*args):
+    return ns(
         "browser", "setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
         "--bounding-set=-all", "--no-new-privs",
-        sys.executable, str(HERE / "fixture.py"), "probe", address, str(port), transport,
-        capture_output=True,
+        sys.executable, str(HERE / "fixture.py"), *args,
+        stdout=subprocess.PIPE,
     )
+
+
+def expect(allowed, address, port=8443, transport="tcp"):
+    result = browser_probe("probe", address, str(port), transport)
     if result.stdout.strip() != ("allowed" if allowed else "blocked"):
         raise AssertionError(f"{address}:{port}/{transport}: {result.stdout.strip()}")
     print(f"{result.stdout.strip()} {address}:{port}/{transport}")
+
+
+def probe_pmtu():
+    # Linux IPv4 socket options. Require the actual ICMP error and advertised
+    # MTU from the error queue, since an oversized datagram can also time out.
+    ip_mtu_discover, ip_pmtudisc_do, ip_recverr = 10, 2, 11
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.setsockopt(socket.IPPROTO_IP, ip_mtu_discover, ip_pmtudisc_do)
+        sock.setsockopt(socket.IPPROTO_IP, ip_recverr, 1)
+        sock.connect(("9.9.9.9", 3478))
+        sock.send(b"x" * 1400)
+        _, ancillary, _, _ = sock.recvmsg(1500, socket.CMSG_SPACE(32), socket.MSG_ERRQUEUE)
+        for level, kind, data in ancillary:
+            if (level, kind) == (socket.IPPROTO_IP, ip_recverr):
+                error, origin, icmp_type, code, _, mtu, _ = struct.unpack_from("=IBBBBII", data)
+                if (error, origin, icmp_type, code, mtu) == (errno.EMSGSIZE, 2, 3, 4, UPLINK_MTU):
+                    print(f"received IPv4 ICMP fragmentation-needed with MTU {mtu}")
+                    return
+        raise AssertionError(f"expected ICMP fragmentation-needed with MTU {UPLINK_MTU}: {ancillary!r}")
 
 
 def fixture():
@@ -110,6 +137,8 @@ def fixture():
 
         pair("router", "edge", "browser", "eth0")
         pair("router", "uplink", "public", "eth0")
+        for name, device in (("router", "uplink"), ("public", "eth0")):
+            ns(name, "ip", "link", "set", "dev", device, "mtu", str(UPLINK_MTU))
         pair("router", "other", "neighbor", "eth0")
         assign("router", "edge", "10.77.0.1/30")
         assign("browser", "eth0", "10.77.0.2/30")
@@ -153,7 +182,7 @@ table ip fixture_nat {
 """)
 
         for name, addresses in (
-            ("browser", ["127.0.0.1", "127.0.0.11", "::1"]),
+            ("browser", ["127.0.0.1", "127.0.0.11", "::1", "10.77.0.2"]),
             ("router", ["8.8.8.8", "10.77.0.1"]),
             ("public", ["9.9.9.9", "9.9.9.10", "169.254.169.254", "168.63.129.16",
                         "192.168.10.1", "2001:4860:88::2"]),
@@ -198,6 +227,8 @@ table ip fixture_nat {
 
         for transport, port in (("tcp", 53), ("udp", 53), ("tcp", 8443), ("udp", 3478)):
             expect(True, "9.9.9.9", port, transport)
+        pmtu = browser_probe("pmtu")
+        print(pmtu.stdout.strip())
         expect(True, "127.0.0.1")
         expect(False, "127.0.0.1", 53, "udp")
         expect(False, "127.0.0.11", 53, "udp")
@@ -226,6 +257,11 @@ table ip fixture_nat {
         expect(True, "::1")
         expect(False, "2001:4860:88::2")
         expect(True, "127.0.0.11", 53, "udp")
+        local_output = ns("router", sys.executable, str(HERE / "fixture.py"),
+                          "probe", "10.77.0.2", "8443", "udp", capture_output=True)
+        if local_output.stdout.strip() != "blocked":
+            raise AssertionError("router-local UDP reached the browser")
+        print("blocked router-local UDP to browser")
         for address in ("10.77.0.1", "169.254.169.254", "8.8.8.8", "8.8.4.4",
                         "11.0.0.2", "9.9.9.10", "9.9.9.11"):
             expect(False, address)
@@ -239,7 +275,7 @@ table ip fixture_nat {
         }
         required = {
             "blocked destination", "host or non-unicast route", "other network",
-            "destination NAT", "IPv6 or other non-IPv4",
+            "destination NAT", "IPv6 or other non-IPv4", "other router output to browser",
         }
         if missing := required - used:
             raise AssertionError(f"missing router drop evidence: {sorted(missing)}")
@@ -257,5 +293,7 @@ if __name__ == "__main__":
         serve(sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] == "probe":
         print("allowed" if probe(*sys.argv[2:]) else "blocked")
+    elif len(sys.argv) > 1 and sys.argv[1] == "pmtu":
+        probe_pmtu()
     else:
         fixture()

@@ -46,6 +46,8 @@ table inet callperch_egress {
 
     chain output {
         type filter hook output priority -10; policy accept;
-        oifname "$router_link" counter drop
+        # Report a smaller path MTU for a tracked browser flow.
+        oifname "$router_link" ip daddr $address icmp type destination-unreachable icmp code frag-needed ct direction reply ct state related counter accept
+        oifname "$router_link" counter drop comment "other router output to browser"
     }
 }
