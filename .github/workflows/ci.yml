@@ -27,6 +27,22 @@ jobs:
         env:
           CALLPERCH_TEST_LINUX_NAMESPACE: '1'
 
+      - name: Build the locked Linux service image
+        id: service
+        run: |
+          docker buildx build --load --file deploy/images/Dockerfile --tag callperch-service:ci .
+          image=$(docker image inspect --format '{{.Id}}' callperch-service:ci)
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Scan the exact service image
+        env:
+          SERVICE_IMAGE: ${{ steps.service.outputs.image }}
+        run: ./scripts/scan-image "$SERVICE_IMAGE" "$RUNNER_TEMP/service-evidence"
+      - name: Smoke-test the same image offline
+        if: steps.service.outcome == 'success' && !cancelled()
+        env:
+          SERVICE_IMAGE: ${{ steps.service.outputs.image }}
+        run: ./scripts/smoke-service-image "$SERVICE_IMAGE"
+
   rustsec:
     name: RustSec audit
     runs-on: ubuntu-24.04

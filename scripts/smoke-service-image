@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 || ! $1 =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "Usage: $0 LOCAL_SERVICE_IMAGE_ID" >&2
+    exit 2
+fi
+image=$1
+probe=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+docker pull "$probe" >/dev/null
+
+test "$(docker image inspect --format '{{.Id}} {{.Os}} {{.Config.User}}{{if index .Config "Volumes"}} volumes{{end}}' "$image")" \
+    = "$image linux 10001:10001"
+
+volume=$(docker volume create)
+service=
+cleanup() {
+    if [[ -n "$service" ]]; then docker rm -f "$service" >/dev/null; fi
+    docker volume rm "$volume" >/dev/null
+}
+trap cleanup EXIT
+runtime=(--pull=never --read-only --cap-drop=ALL --security-opt=no-new-privileges)
+service=$(docker create "${runtime[@]}" --network=none --pids-limit=64 \
+    --mount "type=volume,source=$volume,target=/var/lib/callperch" \
+    -e CALLPERCH_API_TOKEN=offline-smoke-token-only-0123456789abcdef \
+    -e CALLPERCH_JOURNAL_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    -e OPENAI_API_KEY=offline-smoke-placeholder "$image")
+docker start "$service" >/dev/null
+
+# Share only loopback with the probe. This service starts from an empty journal.
+if ! docker run --rm "${runtime[@]}" --network "container:$service" \
+    --user 10001:10001 "$probe" timeout 35 sh -ec '
+        until ready=$(wget -qO- -T 2 http://127.0.0.1:8080/readyz) &&
+              [ "$ready" = "$1" ]; do
+            sleep 0.2
+        done
+    ' smoke '{"status":"ready"}'; then
+    docker logs "$service" >&2
+    exit 1
+fi
+
+docker stop --signal SIGTERM --time 15 "$service" >/dev/null
+test "$(docker inspect --format '{{.State.ExitCode}}' "$service")" = 0
+docker run --rm "${runtime[@]}" --network=none --user 10001:10001 \
+    --mount "type=volume,source=$volume,target=/journal,readonly" \
+    "$probe" sh -ec 'test "$(stat -c "%u:%g:%a" /journal)" = 10001:10001:700
+                   test -s /journal/journal.sqlite'
+echo "Offline service readiness, writable journal and clean SIGTERM verified for $image"

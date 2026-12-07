@@ -1,0 +1,11 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**
+!deploy/
+!deploy/images/
+!deploy/images/Dockerfile

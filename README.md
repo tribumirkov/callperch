@@ -10,6 +10,47 @@ From a fresh clone, install Rust through rustup and build the executable with
 `cargo build --workspace --locked --release`. Run
 `target/release/callperch --help` for the available roles.
 
+### Build and verify the Linux service image
+
+On a native Docker host, use Docker Buildx, Bash, Python 3 and curl.
+The build fetches the locked Rust dependencies, compiles offline, and copies
+the release binary into a digest-pinned Debian 13 Distroless runtime. The
+image starts `callperch serve` as UID/GID `10001:10001` and expects a writable
+journal mount at `/var/lib/callperch`. Supply operational configuration and
+credentials at runtime.
+
+```sh
+docker buildx build --load --file deploy/images/Dockerfile --tag callperch-service:local .
+service_image=$(docker image inspect --format '{{.Id}}' callperch-service:local)
+evidence=$(mktemp -d)
+./scripts/scan-image "$service_image" "$evidence/service"
+./scripts/smoke-service-image "$service_image"
+```
+
+The required Workspace checks run this build, scan and smoke sequence.
+The scan binds the saved image configuration and layers to the inspected
+artifact and the Trivy report. It requires fresh advisories and supported
+Debian package coverage, and blocks high and critical findings including
+unfixed ones. It also checks NVD for the exact bundled SQLite amalgamation
+because it is compiled into the binary. The evidence directory holds the
+identity, binary hash, scanner report, advisory inputs and gate log.
+RustSec audits the locked Rust dependencies separately.
+
+The synthetic smoke uses isolated loopback and an empty disposable journal
+volume. It verifies HTTP readiness and clean SIGTERM shutdown without any
+external service access. Use the same verified local image ID as
+`service_image` in the launcher configuration for a local build.
+
+For a published release, load its exact platform manifest and pass the local
+`repository@sha256:…` reference to `scripts/scan-image` with a fresh evidence
+directory. Recheck each released platform digest with fresh advisories,
+including before deployment or rollback. Scheduled rescans require a
+published digest source.
+
+Browser image release and consented live Google Meet, Microsoft Teams and
+OpenAI checks remain pending. A full capture installation requires a
+separately qualified browser image.
+
 ### Start on a native Linux Docker host
 
 Use rootful Docker Engine 28 or newer with its local Unix socket, Python 3,

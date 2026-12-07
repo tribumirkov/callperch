@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ $# != 2 || ! $1 =~ ^([a-z0-9][a-z0-9._:/-]*(:[A-Za-z0-9_.-]+)?@)?sha256:[a-f0-9]{64}$ ]]; then
+    echo "Usage: $0 IMAGE_ID_OR_LOCAL_PLATFORM_DIGEST NEW_EVIDENCE_DIRECTORY" >&2
+    exit 2
+fi
+reference=$1
+umask 077
+mkdir -- "$2"
+evidence=$(cd -- "$2" && pwd)
+archive="$evidence/image.tar"
+container=
+cleanup() {
+    if [[ -n "$container" ]]; then docker rm -v "$container" >/dev/null; fi
+    if [[ -f "$archive" ]]; then rm -- "$archive"; fi
+}
+trap cleanup EXIT
+
+# Resolve once and address the scan, inventory and extraction by immutable ID.
+# A registry manifest list must be scanned separately for each platform.
+image=$(docker image inspect --format '{{.Id}}' "$reference")
+docker image inspect "$reference" > "$evidence/image.json"
+printf '%s\n' "$reference" > "$evidence/requested-reference"
+printf 'Service %s\n' "$image"
+container=$(docker create --pull=never --network none "$image")
+docker cp "$container:/usr/local/bin/callperch" "$evidence/callperch.bin"
+docker cp "$container:/usr/share/callperch/sqlite-version" "$evidence/sqlite-version"
+python3 - "$evidence" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+folder = Path(sys.argv[1])
+binary = folder / "callperch.bin"
+digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+print("Callperch binary SHA-256", digest)
+(folder / "binary.sha256").write_text(digest + "\n")
+binary.unlink()
+PY
+
+trivy=ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+printf '%s\n' "$trivy" > "$evidence/scanner"
+cache=${CALLPERCH_TRIVY_CACHE:-"$evidence/cache"}
+mkdir -p -- "$cache"
+cache=$(cd -- "$cache" && pwd)
+docker image save --output "$archive" "$image"
+python3 "$root/deploy/images/archive-identity.py" "$evidence" | tee "$evidence/identity.json"
+docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+    --mount "type=bind,src=$archive,dst=/candidate.tar,readonly" \
+    --mount "type=bind,src=$cache,dst=/cache" \
+    "$trivy" --cache-dir /cache image --config '' \
+    --input /candidate.tar --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+    --timeout 12m --no-progress --scanners vuln --list-all-pkgs --ignorefile '' \
+    --format json > "$evidence/trivy.json"
+cp "$cache/db/metadata.json" "$evidence/trivy-db.json"
+
+fetch() {
+    curl -q --fail --silent --show-error --location --compressed --retry 2 --max-time 180 "$@"
+}
+nvd=https://services.nvd.nist.gov/rest/json/cves/2.0
+sqlite_version=$(cat "$evidence/sqlite-version")
+fetch -G "$nvd" --data-urlencode isVulnerable \
+    --data-urlencode "cpeName=cpe:2.3:a:sqlite:sqlite:$sqlite_version:*:*:*:*:*:*:*" \
+    > "$evidence/sqlite-nvd.json"
+fetch -G "$nvd" --data-urlencode isVulnerable --data-urlencode cveId=CVE-2026-119374 \
+    --data-urlencode "cpeName=cpe:2.3:a:sqlite:sqlite:3.53.4:*:*:*:*:*:*:*" \
+    > "$evidence/sqlite-control.json"
+
+python3 -u "$root/deploy/images/advisories.py" "$image" "$evidence" 2>&1 | tee "$evidence/gate.log"
