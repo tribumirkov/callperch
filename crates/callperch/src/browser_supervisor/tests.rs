@@ -12,6 +12,8 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use super::*;
+
+mod journey;
 use crate::{
     browser_control::{RunMessage, SpeakerCoverage, SpeakerLabel},
     journal::CaptureId,
@@ -54,9 +56,14 @@ impl Sidecar {
     }
 
     async fn request(&self) -> (ControlSocket, RunMessage<Request>) {
+        let (socket, request) = self.next_request().await;
+        assert_eq!(request.key, KEY);
+        (socket, request)
+    }
+
+    async fn next_request(&self) -> (ControlSocket, RunMessage<Request>) {
         let mut socket = ControlSocket::new(self.accept().await);
         let request = socket.read_request(by()).await.unwrap();
-        assert_eq!(request.key, KEY);
         (socket, request)
     }
 }
@@ -90,8 +97,12 @@ fn submit_until(
 }
 
 async fn send(sidecar: &mut ControlSocket, body: Response) {
+    send_for(sidecar, KEY, body).await;
+}
+
+async fn send_for(sidecar: &mut ControlSocket, key: RunKey, body: Response) {
     sidecar
-        .send_response(&RunMessage { key: KEY, body }, by())
+        .send_response(&RunMessage { key, body }, by())
         .await
         .unwrap();
 }
@@ -133,7 +144,12 @@ async fn command(backend: &mut Backend) -> Value {
 async fn backend() -> (String, JoinHandle<Backend>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-    let worker = tokio::spawn(async move {
+    let worker = tokio::spawn(async move { negotiate(&listener).await });
+    (endpoint, worker)
+}
+
+async fn negotiate(listener: &TcpListener) -> Backend {
+    timeout(WAIT, async {
         let mut socket = accept_async(listener.accept().await.unwrap().0)
             .await
             .unwrap();
@@ -146,8 +162,9 @@ async fn backend() -> (String, JoinHandle<Backend>) {
         )
         .await;
         socket
-    });
-    (endpoint, worker)
+    })
+    .await
+    .expect("backend negotiation")
 }
 
 fn client(sidecar: &Sidecar, observations: Observations, endpoint: String) -> BrowserSupervisor {
@@ -168,6 +185,14 @@ async fn admitted(
 ) -> ControlSocket {
     let (mut socket, request) = sidecar.request().await;
     assert!(matches!(request.body, Request::Launch { .. }));
+    admit(&mut socket, KEY).await;
+    assert!(matches!(event(events).await, Observation::BrowserStarted));
+    assert!(matches!(event(events).await, Observation::Lobby));
+    assert!(matches!(event(events).await, Observation::Admitted));
+    socket
+}
+
+async fn admit(socket: &mut ControlSocket, key: RunKey) {
     for body in [
         Response::LaunchAck {
             status: LaunchStatus::Requested,
@@ -176,12 +201,8 @@ async fn admitted(
         Response::Lobby,
         Response::Admitted,
     ] {
-        send(&mut socket, body).await;
+        send_for(socket, key, body).await;
     }
-    assert!(matches!(event(events).await, Observation::BrowserStarted));
-    assert!(matches!(event(events).await, Observation::Lobby));
-    assert!(matches!(event(events).await, Observation::Admitted));
-    socket
 }
 
 async fn ready(sidecar: &Sidecar, events: &mut mpsc::Receiver<SupervisorEvent>) -> ControlSocket {
