@@ -143,7 +143,7 @@ the same accepted request returns that capture's status.
 | `CALLPERCH_DEFAULT_ADMISSION_MS` | 300000 (5 minutes). |
 | `CALLPERCH_MAX_ADMISSION_MS` | 600000 (10 minutes). |
 | `CALLPERCH_FUTURE_HORIZON_MS` | 604800000 (7 days). |
-| `CALLPERCH_MAX_MEETING_MS` | 2700000 (45 minutes). |
+| `CALLPERCH_MAX_MEETING_MS` | 2700000 (45 minutes), capped at 3540000 (59 minutes) to reserve time for Realtime finalization. |
 | `CALLPERCH_FINALIZATION_MS` | 120000 (2 minutes). |
 | `CALLPERCH_TEARDOWN_MS` | 30000 (30 seconds). |
 | `CALLPERCH_STARTUP_CLEANUP_MS` | 30000 (30 seconds) to confirm cleanup of a previous run. |

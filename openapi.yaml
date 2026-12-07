@@ -253,7 +253,7 @@ components:
         stop_at:
           type: string
           format: date-time
-          description: Hard stop strictly after the admission deadline.
+          description: Hard stop strictly after the admission deadline and at most 59 minutes after join_at.
     CaptureStatus:
       type: object
       required: [capture_id, provider, status, result_status, browser_state]

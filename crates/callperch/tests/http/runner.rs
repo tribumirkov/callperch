@@ -542,43 +542,48 @@ fn synthetic_runner_rejects_an_unopenable_link_without_launching() {
 }
 
 #[test]
-fn mismatched_backend_revision_fails_the_durable_job_before_launch() {
+fn unsupported_backend_settings_fail_durable_jobs_before_launch() {
     run(async {
-        let fixture = Fixture::new();
-        let _app = scheduled_app(&fixture, true).await;
-        let db = rusqlite::Connection::open(&fixture.db).unwrap();
-        let recorded: (String, String) = db
-            .query_row("SELECT stt_model, stt_revision FROM captures", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(
-            recorded,
-            ("gpt-live-transcribe".into(), "openai-realtime-v1".into())
-        );
-        db.execute("UPDATE captures SET stt_revision = 'retired-fixture'", [])
-            .unwrap();
-        drop(db);
+        for update in [
+            "UPDATE captures SET stt_revision = 'retired-fixture'",
+            "UPDATE captures SET stop_at = join_at + 3540001, max_meeting = 3540001,
+                 reserved_until = join_at + 3540001 + finalization + teardown",
+        ] {
+            let fixture = Fixture::new();
+            let _app = scheduled_app(&fixture, false).await;
+            let db = rusqlite::Connection::open(&fixture.db).unwrap();
+            let recorded: (String, String) = db
+                .query_row("SELECT stt_model, stt_revision FROM captures", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(
+                recorded,
+                ("gpt-live-transcribe".into(), "openai-realtime-v1".into())
+            );
+            db.execute(update, []).unwrap();
+            drop(db);
 
-        let driver = Synthetic::new(&fixture);
-        let mut runner = driver.runner(&fixture);
-        assert_eq!(runner.poll(|| at(0, START)).unwrap(), Poll::Idle);
-        assert!(matches!(
-            runner.poll(|| at(1, START)).unwrap(),
-            Poll::Reaping(_)
-        ));
-        assert!(driver.0.borrow().launches.is_empty());
-        assert_eq!(
-            state(&fixture, A),
-            (
-                Status::Failed,
-                Some(Reason::Join(
-                    JoinFailure::TranscriptionConfigurationUnavailable
-                ))
-            )
-        );
-        driver.confirm_reaping();
-        assert_eq!(runner.poll(|| at(2, START)).unwrap(), Poll::Idle);
+            let driver = Synthetic::new(&fixture);
+            let mut runner = driver.runner(&fixture);
+            assert_eq!(runner.poll(|| at(0, START)).unwrap(), Poll::Idle);
+            assert!(matches!(
+                runner.poll(|| at(1, START)).unwrap(),
+                Poll::Reaping(_)
+            ));
+            assert!(driver.0.borrow().launches.is_empty());
+            assert_eq!(
+                state(&fixture, A),
+                (
+                    Status::Failed,
+                    Some(Reason::Join(
+                        JoinFailure::TranscriptionConfigurationUnavailable
+                    ))
+                )
+            );
+            driver.confirm_reaping();
+            assert_eq!(runner.poll(|| at(2, START)).unwrap(), Poll::Idle);
+        }
     });
 }
 

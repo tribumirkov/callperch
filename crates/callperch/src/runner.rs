@@ -12,6 +12,7 @@ use crate::{
         Metadata, TranscriptTurn, TurnWrite,
     },
     meeting_link::{MeetingLink, MeetingLinkCodec},
+    transcription::MAX_SCHEDULE_MS,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -501,6 +502,9 @@ impl<S: Supervisor> Runner<S> {
         };
         let active = Active::new(&claim, claimed_at, &self.limits);
         let key = active.key;
+        let schedule = &claim.metadata.schedule;
+        let within_backend_budget =
+            schedule.stop_at().0 <= schedule.join_at().0.saturating_add(MAX_SCHEDULE_MS);
         let link = self
             .codec
             .open(key.capture, &claim.sealed_link)
@@ -522,7 +526,10 @@ impl<S: Supervisor> Runner<S> {
         {
             return self.advance(now);
         }
-        let failure = match (claim.has_supported_backend, link.as_ref()) {
+        let failure = match (
+            claim.has_supported_backend && within_backend_budget,
+            link.as_ref(),
+        ) {
             (false, _) => Some(JoinFailure::TranscriptionConfigurationUnavailable),
             (true, Some(link)) => match self.supervisor.launch(Launch {
                 key,
