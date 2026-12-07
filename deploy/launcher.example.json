@@ -1,0 +1,12 @@
+{
+  "service_image": "registry.example/callperch/service@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "browser_image": "registry.example/callperch/browser@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "router_namespace": "callperch-router",
+  "uplink": "wan0",
+  "local_prefixes": ["203.0.113.1/32"],
+  "dns": ["9.9.9.9", "149.112.112.112"],
+  "journal_directory": "/srv/callperch/journal",
+  "service_env_file": "/etc/callperch/service.env",
+  "browser_seccomp": "/etc/callperch/browser-seccomp.json",
+  "port": 8080
+}

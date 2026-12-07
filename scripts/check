@@ -3,6 +3,8 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+python3 -B deploy/test_launcher.py
+
 # Include all features and leave the platform unfiltered to cover every target.
 cargo metadata --locked --format-version 1 --all-features | python3 -c '
 import json
@@ -70,5 +72,10 @@ print(executable)
         cp -R -- deploy /run/callperch-fixture/
         cd /run/callperch-fixture
         python3 -B deploy/egress/fixture.py
+        python3 -B deploy/test_launcher_network.py
     '
+
+    fixture_image=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    docker pull "$fixture_image"
+    ./deploy/test_docker.sh "$fixture_image"
 fi

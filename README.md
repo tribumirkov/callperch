@@ -10,97 +10,115 @@ From a fresh clone, install Rust through rustup and build the executable with
 `cargo build --workspace --locked --release`. Run
 `target/release/callperch --help` for the available roles.
 
-Run the service and browser sidecar as separate processes. The service runs on
-Unix. The sidecar needs an exclusive Linux PID namespace with the sidecar as
-non-root PID 1, all container capabilities dropped, no-new-privileges, and a
-sandbox-capable Chromium installation. Use a read-only root filesystem, bounded
-disposable profile and shared-memory mounts, and CPU, memory, and PID limits.
-Mount a deployment-owned control directory with mode `0700` writable in the
-sidecar and read-only in the service. Run both as the same non-root numeric UID
-so the service can connect to the mode `0600` socket. Keep the directory and its
-ancestors under trusted deployment control. Mount the journal and supply
-credentials only in the service. Keep the API on a private interface.
+### Start on a native Linux Docker host
 
-### Linux browser egress
+Use rootful Docker Engine 28 or newer with its local Unix socket, Python 3,
+iproute2, nftables, and sysctl. Use a host that supports Chromium's unprivileged
+user namespace sandbox, with Docker's default private PID namespaces and
+numeric UID mapping. Keep Docker's bridge firewall enabled, with direct routing
+and trusted host interfaces disabled for the service bridge. Run from a
+trusted checkout. The launcher is the foreground supervisor for both roles.
+[Docker port publishing and direct routing](https://docs.docker.com/engine/network/port-publishing/).
 
-[The egress installer](deploy/egress/install.py) prepares a dedicated routed
-veth. This subsystem supplies the network policy. A launcher using approved,
-digest-pinned application images must still provision the containers and wire
-the startup and teardown sequence below.
-
-1. Create the browser network namespace offline with a dedicated, unbridged
-   veth pair. Keep both ends administratively down. Use the other end in the
-   Linux routing namespace that owns the host's public IPv4 addresses and
-   receives the browser's packets before destination NAT. Keep the service and
-   other containers off this veth. Give the browser a dedicated IPv4 address
-   and use the router as its default gateway once the link is ready.
-2. Expose both namespaces to the trusted launcher as named `ip netns` handles.
-   From the Linux router, run the installer with Python 3, iproute2, nftables,
-   and sysctl. Repeat `--deny` for local prefixes reached over the Internet
-   uplink, including public LAN ranges and any upstream VIP or NAT aliases
-   that lead back to the installation. Use `--no-extra-local-ranges` when the
-   uplink has none. A host routing lookup sees addresses assigned to Linux but
-   cannot identify local aliases owned by upstream infrastructure. Use a
-   dedicated Internet uplink and keep the declared ranges current.
-
-   ```sh
-   python3 deploy/egress/install.py \
-     --router-ns router --browser-ns browser \
-     --router-link cp-edge --browser-link eth0 --uplink uplink \
-     --address 10.77.0.2 --deny "$CALLPERCH_LOCAL_PUBLIC_PREFIX"
-   ```
-
-3. The installer activates the veth after both policies load and IPv6 checks
-   pass. Start the sidecar only after successful activation and routing setup.
-   If setup fails, retire the incomplete setup. The launcher owns routing,
-   IPv4 forwarding and any required source NAT. Use direct public IPv4 DNS
-   resolvers in the browser's resolver configuration. Keep the browser link
-   out of forwarding offload, proxies, bridges and other paths that bypass
-   the routing policy. Stop the browser and take the link down before removing
-   rules or changing the topology.
-
-The browser namespace drops IPv6 and disables it with sysctls. It permits
-high-port TCP on `127.0.0.1` for the private CDP listener and denies other IP
-loopback traffic, including Docker's DNS proxy. The router filters before DNAT,
-including a routing lookup for host-owned addresses, and denies host delivery,
-forwarding to any interface other than the Internet uplink, and forwarded
-connections redirected by DNAT. Both layers deny special-use and declared
-local IPv4 ranges. Public IPv4 TCP and UDP carry DNS, HTTPS and media. The
-private Unix control socket uses filesystem permissions independently of IP.
-
-Inside the prepared browser namespace, start the sidecar as PID 1. Adapt the
-executable and directory paths to the files mounted there.
+1. Provision a **dedicated, named Linux router namespace** with an active
+   Internet uplink, an IPv4 default route, and IPv4 forwarding already enabled.
+   Give it one name and reserve it exclusively for this launcher. Use the
+   routing namespace that sees browser packets before destination NAT. Reserve
+   `10.77.0.0/30` for the launcher's point-to-point link. Keep this link out
+   of bridges, forwarding offload, and proxies. The launcher installs scoped
+   source NAT and the [pinned egress policy](deploy/egress/install.py) inside
+   the dedicated namespaces. The router namespace and its uplink remain
+   available for the next run.
+2. Copy [launcher.example.json](deploy/launcher.example.json) to
+   `/etc/callperch/launcher.json` and replace the example values. Set
+   `local_prefixes` to every additional local IPv4 prefix reachable over the
+   uplink, including public LAN ranges and upstream VIP or NAT aliases that
+   return to the installation. Use an empty array only when there are none.
+   Set `dns` to direct public IPv4 resolvers outside the denied prefixes.
+3. Put the **two separately approved platform image digests** in the config
+   and load the referenced images into the local daemon before launch. The
+   launcher requires repository references ending in `@sha256:<64 hex digits>`
+   and uses `--pull=never`. Approval of the exact images and their packages
+   happens before provisioning. Each image supplies
+   `/usr/local/bin/callperch` and declares zero image volumes. The browser
+   image also supplies `/bin/sh`, `sleep`, a sandbox-capable
+   `/usr/bin/chromium`, and the local browser runtime dependencies. Supply its
+   reviewed, default-deny OCI seccomp JSON at `browser_seccomp`. Verify
+   Chromium namespace and Seccomp-BPF sandboxing with that exact image,
+   profile, and host.
+4. Mount an encrypted filesystem at `journal_directory` and make its root
+   `10001:10001`, mode `0700`. Keep its ancestors under root ownership.
+   Filesystem encryption protects the database and SQLite side files. Callperch
+   separately encrypts persisted join links with `CALLPERCH_JOURNAL_KEY`.
+   Keep that key stable across restarts. Store `CALLPERCH_API_TOKEN`,
+   `CALLPERCH_JOURNAL_KEY`, and `OPENAI_API_KEY` as three `NAME=value` entries
+   in `service_env_file`, owned by root with mode `0600`. Keep the config,
+   seccomp profile, and credential file under root-owned directories outside
+   the checkout. For a new installation, generate the API token and journal
+   key as separate values with `openssl rand -hex 32`. The journal and
+   credentials are passed exclusively to the service.
 
 ```sh
-exec env -i \
-  CALLPERCH_BROWSER_SOCKET=/run/callperch-browser/control.sock \
-  CALLPERCH_CHROMIUM_EXECUTABLE=/usr/bin/chromium \
-  CALLPERCH_BROWSER_PROFILE_ROOT=/run/callperch-profiles \
-  /usr/local/bin/callperch browser-sidecar
-```
-
-The sidecar refuses any pre-existing entry at the socket path. After an
-unclean exit, retire the old browser namespace and provision a fresh control
-directory for both roles. Start the sidecar before the service.
-
-In the service environment, provision the three credentials from your secret
-store. For a fresh journal, generate separate values for the API token and
-journal key with `openssl rand -hex 32`. Keep the journal key stable across
-restarts. Use a writable durable directory for the journal.
-
-```sh
-export CALLPERCH_BROWSER_SOCKET=/run/callperch-browser/control.sock
-export CALLPERCH_DB_PATH=/var/lib/callperch/journal.sqlite
-# Supply CALLPERCH_API_TOKEN, CALLPERCH_JOURNAL_KEY, and OPENAI_API_KEY here.
-target/release/callperch serve &
-service_pid=$!
+python3 deploy/launch.py --validate deploy/launcher.example.json
+sudo python3 deploy/launch.py /etc/callperch/launcher.json
+# Run in another terminal once the launcher reports readiness.
 curl --fail-with-body --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-Omitting `serve` starts the same service. Wait for HTTP 200 readiness after
-journal recovery before scheduling work. The service uses the OpenAI Realtime
-`gpt-live-transcribe` adapter and sends incoming meeting audio to OpenAI
-during a capture.
+The example syntax check needs neither root nor Docker. The launcher's startup
+budget is 90 seconds after configuration and mount validation. It starts an
+offline keeper with Docker networking disabled, attaches its network namespace
+by verified local PID, and creates a downed, dedicated veth pair. Only the
+egress installer brings the pair up, after both nftables transactions and its
+IPv6 checks succeed. The launcher then adds the browser's default route.
+The sidecar starts directly as non-root PID 1 in an exclusive PID namespace.
+It shares only the keeper's network namespace. The keeper supplies the public
+DNS resolver configuration. The browser has no published ports. The service
+uses a dedicated Docker bridge and publishes HTTP on IPv4 host loopback only.
+
+Both roles use UID and GID `10001`, read-only root filesystems, and zero
+container capabilities. The browser uses bounded tmpfs mounts for profiles and
+temporary files, 128 MiB of shared memory, and CPU, memory, and PID limits.
+The launcher makes a fresh, owner-only control directory under the root-owned
+`/run/callperch/<router_namespace>` lease. It mounts the directory writable in
+the sidecar and read-only in the service. The sidecar creates the mode `0600`
+socket. The launcher waits for the socket before starting the service, then
+waits for the service's HTTP readiness after journal recovery. The service
+opens browser control connections during captures. Use the
+[capture API example](#schedule-and-retrieve-a-capture) for the schedule-to-transcript flow.
+
+### Shutdown and recovery
+
+Send SIGTERM to the foreground launcher or press Ctrl-C. It stops the service
+first so it can drain and request browser cleanup. It then stops the sidecar,
+removes the dedicated veth before removing its policy tables, and retires the
+keeper and namespace handle. Docker stop has a finite grace period for each
+role. Any workload exit also triggers teardown. The SQLite volume is preserved.
+
+If startup fails, the same teardown runs. An egress setup failure prevents the
+sidecar from starting. A Docker or namespace command timeout can leave an
+ambiguous resource, so the launcher retains the lease and reports that
+recovery is required. It also retains unexpected control entries, including a
+stale socket after an unclean exit. An existing lease blocks a new launch.
+Keep a supervisor configured to signal the launcher and let it finish cleanup
+before any restart.
+
+For manual recovery after a launcher crash or a retained lease, first confirm
+the old launcher is gone. Read the root-owned `run` file in the lease. It
+records the run name, Docker ownership label, and router veth name. Use
+`docker ps -a --filter label=<ownership-label>` and
+`docker network ls --filter label=<ownership-label>` on the local daemon.
+Verify ownership, stop and remove the recorded service and browser containers,
+and disconnect and remove the recorded router veth. Remove only
+`inet callperch_egress` and `ip callperch_snat` inside the dedicated router
+namespace after confirming the old veth is gone. Retire the keeper, the
+recorded browser namespace handle, and the run's service bridge. After
+confirming both roles and their network resources are gone, remove the stale
+socket or move the retired lease aside for inspection. Use a fresh control
+directory on the next launch. Never restart an individual container or reuse
+a previous keeper. Use the same encrypted journal mount and key for
+same-volume recovery. An upgrade or rollback uses the same full stop/start
+sequence with approved digests and a compatible journal schema.
 
 Every accepted schedule records the model and transcription configuration
 revision. Drain or cancel queued captures before replacing an incompatible
@@ -200,15 +218,6 @@ curl --fail-with-body --silent --show-error --request DELETE \
 An active cancellation returns HTTP 202 and can be polled until cleanup
 finishes. A queued cancellation or finalized erasure returns HTTP 204.
 
-## Stop the processes
-
-To stop, send SIGTERM to the service (`kill -TERM "$service_pid"` and
-`wait "$service_pid"` in the shell above). Then send SIGTERM to the browser
-sidecar through the namespace supervisor and wait for it to exit. Both roles
-also accept SIGINT. The service fences active work and drains HTTP within the
-configured shutdown budget and I/O allowance. The sidecar waits for browser
-cleanup within its local limits.
-
 ## Capture ID retention
 
 Use a fresh random capture ID for each new request. An accepted ID keeps its
@@ -251,12 +260,13 @@ from `rust-toolchain.toml`. From the repository root, run:
 ./scripts/check
 ```
 
-The script checks the locked dependency graph for `capture-core`, formatting,
-Clippy across workspace targets with warnings treated as errors, tests, and a
-locked release build. On a Linux host with Docker, nftables, iproute2 and sudo,
-`CALLPERCH_TEST_LINUX_NAMESPACE=1 ./scripts/check` also exercises process
-cleanup and egress in disposable, offline namespaces. GitHub Actions runs
-these checks and audits `Cargo.lock` with fresh RustSec advisory data.
+The script checks launcher configuration, the locked dependency graph for
+`capture-core`, formatting, Clippy, tests, and the locked release build.
+On Linux with Docker, nftables, iproute2 and sudo, run
+`CALLPERCH_TEST_LINUX_NAMESPACE=1 ./scripts/check` to also exercise process
+cleanup, network sharing, and launcher routing in disposable offline
+namespaces. GitHub Actions runs these checks and audits `Cargo.lock` with
+fresh RustSec advisory data.
 
 ## Private browser control protocol
 
