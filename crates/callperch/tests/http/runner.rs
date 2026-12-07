@@ -848,3 +848,63 @@ fn operational_metrics_and_lifecycle_records_are_private_and_replay_safe() {
         metrics(&reopened).await.json(StatusCode::OK, expected);
     });
 }
+
+#[test]
+fn sqlite_contention_rejects_api_write_and_runner_claim_before_retry() {
+    run(async {
+        use rusqlite::{Connection, Error, ErrorCode, TransactionBehavior};
+
+        let fixture = Fixture::new();
+        let app = scheduled_app(&fixture, false).await;
+        let driver = Synthetic::new(&fixture);
+        let mut runner = driver.runner(&fixture);
+        assert_eq!(runner.poll(|| at(0, START - 1)).unwrap(), Poll::Idle);
+        let mut contender = Connection::open(&fixture.db).unwrap();
+        let lock = contender
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        // Keep the competing writer alive through both finite busy timeouts.
+        capture(&app, "DELETE", B, Value::Null)
+            .await
+            .reason(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
+        assert!(matches!(
+            runner.poll(|| at(1, START)),
+            Err(RunnerError::Journal(JournalError::Sqlite(Error::SqliteFailure(error, _))))
+                if error.code == ErrorCode::DatabaseBusy
+        ));
+        assert!(driver.0.borrow().launches.is_empty());
+        lock.rollback().unwrap();
+        drop(contender);
+        send(&app, "GET", "/readyz", &[], String::new()).await.json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "not_ready"}),
+        );
+
+        let journal = fixture.journal();
+        assert_eq!(journal.status(id(B)).unwrap(), None);
+        assert!(journal.active_capture().unwrap().is_none());
+        assert_eq!(state(&fixture, A), (Status::Scheduled, None));
+        drop(journal);
+
+        assert_eq!(
+            capture(&app, "DELETE", B, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            fixture.journal().status(id(B)).unwrap(),
+            Some(Entry::Revoked)
+        );
+        drop(runner);
+        let mut restarted = driver.runner(&fixture);
+        let key = start(&mut restarted);
+        assert_eq!(key.capture, id(A));
+        assert_eq!(restarted.poll(|| at(2, START)).unwrap(), Poll::Active(key));
+        assert_eq!(driver.0.borrow().launches, [key]);
+        driver.confirm_reaping();
+        restarted
+            .shutdown(at(3, START), Duration::from_millis(50))
+            .unwrap();
+        assert!(fixture.journal().active_capture().unwrap().is_none());
+    });
+}

@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod retention;
+#[cfg(test)]
+mod storage_faults;
 mod transcript;
 pub use transcript::{
     CaptureObservation, CoverageGap, CoverageGapReason, Finalize, Speaker, TranscriptRead,
