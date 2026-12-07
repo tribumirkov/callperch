@@ -76,6 +76,5 @@ print(executable)
     '
 
     fixture_image=alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-    docker pull "$fixture_image"
     ./deploy/test_docker.sh "$fixture_image"
 fi

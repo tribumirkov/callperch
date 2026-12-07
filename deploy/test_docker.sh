@@ -4,6 +4,9 @@ set -euo pipefail
 
 image=${1:?Supply the digest-pinned synthetic Alpine fixture image}
 [[ $image =~ @sha256:[0-9a-f]{64}$ ]]
+platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+[[ $platform == linux/* ]]
+docker pull --platform "$platform" "$image"
 keeper=
 cleanup() {
     if [[ -n "$keeper" ]]; then
@@ -12,13 +15,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-keeper=$(docker run -d --pull=never --network=none --dns=9.9.9.9 \
+keeper=$(docker run -d --pull=never --platform="$platform" --network=none --dns=9.9.9.9 \
     --user=10001:10001 --cap-drop=ALL --security-opt=no-new-privileges --read-only \
     --entrypoint=/bin/sh "$image" -c 'while :; do sleep 3600 & wait $!; done')
 network=$(docker exec "$keeper" readlink /proc/1/ns/net)
 pidns=$(docker exec "$keeper" readlink /proc/1/ns/pid)
 
-docker run --rm --pull=never --network="container:$keeper" \
+docker run --rm --pull=never --platform="$platform" --network="container:$keeper" \
     --user=10001:10001 --cap-drop=ALL --security-opt=no-new-privileges \
     --read-only --init=false --ipc=private --shm-size=128m --pids-limit=256 \
     --tmpfs=/run/callperch-profiles:rw,nosuid,nodev,noexec,size=256m,mode=0700,uid=10001,gid=10001 \
