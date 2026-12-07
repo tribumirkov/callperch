@@ -111,6 +111,9 @@ impl Journal {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        // Apply to every writer, including migration writes. WAL frames have
+        // their own lifecycle and can retain earlier versions of these pages.
+        db.pragma_update(None, "secure_delete", "ON")?;
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
