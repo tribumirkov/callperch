@@ -86,6 +86,7 @@ pub enum Failure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     ContinueInBrowser,
+    ContinueWithoutDevices,
     SetName,
     TurnCameraOff,
     TurnMicrophoneOff,
@@ -139,6 +140,18 @@ pub fn decide(
     if let Err(failure) = validate_navigation(meeting, snapshot.top_level_url) {
         return Fail(failure);
     }
+    decide_surface(meeting, name, progress, snapshot, false)
+}
+
+fn decide_surface(
+    meeting: &MeetingLink,
+    name: &str,
+    progress: Progress,
+    snapshot: &Snapshot<'_>,
+    allow_locked_devices: bool,
+) -> Decision {
+    use Decision::*;
+
     let cues = cues::profile(meeting.provider());
     let mut surface = None;
     let mut conflict = false;
@@ -163,8 +176,8 @@ pub fn decide(
     }
     match (surface, progress) {
         (Some(Surface::BrowserChoice), Progress::Preparing) => Prejoin(
-            unique(snapshot.nodes, |node| cues.browser_choice(node))
-                .and_then(|control| control.target(Action::ContinueInBrowser)),
+            unique(snapshot.nodes, |node| cues.entry_action(node).is_some())
+                .and_then(|control| control.target(cues.entry_action(control.node)?)),
         ),
         (Some(Surface::Prejoin), Progress::Preparing) => {
             if name.trim().is_empty()
@@ -173,7 +186,7 @@ pub fn decide(
             {
                 return Fail(Failure::InvalidName);
             }
-            Prejoin(prejoin(cues, snapshot.nodes, name))
+            Prejoin(prejoin(cues, snapshot.nodes, name, allow_locked_devices))
         }
         (Some(Surface::Lobby), Progress::EntrySubmitted) => Lobby,
         (Some(Surface::Room), Progress::EntrySubmitted | Progress::InCall) => Admitted,
@@ -235,18 +248,25 @@ fn unique<'a>(nodes: &'a [Node<'a>], matches: impl Fn(&Node<'_>) -> bool) -> Opt
         .then_some(Control { index, node })
 }
 
-fn prejoin(cues: &cues::Profile, nodes: &[Node<'_>], name: &str) -> Option<TargetedAction> {
+fn prejoin(
+    cues: &cues::Profile,
+    nodes: &[Node<'_>],
+    name: &str,
+    allow_locked_devices: bool,
+) -> Option<TargetedAction> {
     let field = unique(nodes, |node| cues.name_field(node))?;
     let camera = unique(nodes, |node| cues.camera.matches(node))?;
     let microphone = unique(nodes, |node| cues.microphone.matches(node))?;
     let submit = unique(nodes, |node| cues.submit(node))?;
-    if !field.node.enabled || !camera.node.enabled || !microphone.node.enabled {
-        return None;
-    }
-
     // Confirm explicit state on both controls before taking any action.
     let camera_on = cues.camera.is_on(camera.node)?;
     let microphone_on = cues.microphone.is_on(microphone.node)?;
+    if !field.node.enabled
+        || (!camera.node.enabled && (camera_on || !allow_locked_devices))
+        || (!microphone.node.enabled && (microphone_on || !allow_locked_devices))
+    {
+        return None;
+    }
     if camera_on {
         return camera.target(Action::TurnCameraOff);
     }

@@ -12,11 +12,12 @@
 //! Teams' browser handoff URL in consented calls before release.
 //! An optional sign-in link on a guest form is distinct from an identity prompt.
 
-use super::{Node, Role, Surface};
+use super::{Action, Node, Role, Surface};
 use crate::meeting_link::MeetingProvider;
 
 pub(super) struct Profile {
     browser: Option<&'static str>,
+    without_devices: Option<&'static str>,
     name: &'static str,
     join: &'static str,
     pub camera: Device,
@@ -56,8 +57,14 @@ impl Device {
 }
 
 impl Profile {
-    pub fn browser_choice(&self, node: &Node<'_>) -> bool {
-        node.role == Role::Button && self.browser == Some(node.label)
+    pub fn entry_action(&self, node: &Node<'_>) -> Option<Action> {
+        if node.role != Role::Button {
+            return None;
+        }
+        if self.browser == Some(node.label) {
+            return Some(Action::ContinueInBrowser);
+        }
+        (self.without_devices == Some(node.label)).then_some(Action::ContinueWithoutDevices)
     }
 
     pub fn name_field(&self, node: &Node<'_>) -> bool {
@@ -69,7 +76,7 @@ impl Profile {
     }
 
     pub fn surface(&self, node: &Node<'_>) -> Option<Surface> {
-        if self.browser_choice(node) {
+        if self.entry_action(node).is_some() {
             Some(Surface::BrowserChoice)
         } else if self.name_field(node) || self.submit(node) {
             Some(Surface::Prejoin)
@@ -92,6 +99,7 @@ pub(super) fn profile(provider: MeetingProvider) -> &'static Profile {
 
 static MEET: Profile = Profile {
     browser: None,
+    without_devices: None,
     name: "Your name",
     join: "Ask to join",
     camera: Device::ActionLabels {
@@ -118,6 +126,7 @@ static MEET: Profile = Profile {
 
 static TEAMS: Profile = Profile {
     browser: Some("Continue on this browser"),
+    without_devices: Some("Continue without audio or video"),
     name: "Enter name",
     join: "Join now",
     camera: Device::Switch("Camera"),

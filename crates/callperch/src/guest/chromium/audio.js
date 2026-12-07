@@ -1,6 +1,14 @@
-(function (path, key, workletSource) {
+(function (path, key, workletSource, teamsPasscode) {
     "use strict";
-    if (window !== window.top || location.href.split("?", 1)[0] !== path) return;
+    if (window !== window.top) return;
+    if (location.href.split("?", 1)[0] !== path) {
+        const url = new URL(location.href);
+        if (typeof teamsPasscode !== "string" ||
+            url.origin !== "https://teams.microsoft.com" ||
+            url.pathname !== "/light-meetings/launch" || url.hash ||
+            url.searchParams.getAll("anon").length !== 1 || url.searchParams.get("anon") !== "true" ||
+            url.searchParams.getAll("p").length !== 1 || url.searchParams.get("p") !== teamsPasscode) return;
+    }
 
     const {
         RTCPeerConnection, RTCTrackEvent, RTCRtpReceiver, AudioContext, AudioWorkletNode,

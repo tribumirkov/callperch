@@ -5,7 +5,7 @@ use crate::guest::TargetedAction;
 
 #[tokio::test]
 async fn initial_document_waits_through_loading_and_context_replacement() {
-    let mut replies = [Err(PageError::SessionLost), Ok(false), Ok(true)].into_iter();
+    let mut replies = [Err(PageError::DocumentReplaced), Ok(false), Ok(true)].into_iter();
     wait_for_document(|| std::future::ready(replies.next().unwrap()))
         .await
         .unwrap();
@@ -120,6 +120,25 @@ fn synthetic_dom_preserves_the_guest_policy_contract() {
         };
         assert_eq!(
             evidence.decide(&meeting, name, progress),
+            expected,
+            "{stage}"
+        );
+    }
+    for row in fixture["lightTrace"].as_array().unwrap() {
+        let evidence = Evidence::deserialize(&row["snapshot"]).unwrap();
+        let stage = row["stage"].as_str().unwrap();
+        let (progress, expected) = match stage {
+            "permission" => (
+                Progress::Preparing,
+                action(Action::ContinueWithoutDevices, 0),
+            ),
+            "locked off" => (Progress::Preparing, action(Action::SubmitEntry, 3)),
+            "locked on" => (Progress::Preparing, Ok(Decision::Prejoin(None))),
+            "lobby" => (Progress::EntrySubmitted, Ok(Decision::Lobby)),
+            _ => panic!("unknown light Teams fixture stage"),
+        };
+        assert_eq!(
+            evidence.decide_on_surface(&meeting, name, progress, true),
             expected,
             "{stage}"
         );
