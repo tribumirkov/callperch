@@ -27,7 +27,8 @@ SOCKET = f"{CONTROL}/control.sock"
 ENTRYPOINT = "/usr/local/bin/callperch"
 DOCKER = ("docker", "--host=unix:///var/run/docker.sock")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C"}
-PIN = r"[a-z0-9][a-z0-9._:/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?@sha256:[0-9a-f]{64}"
+DIGEST = r"sha256:[0-9a-f]{64}"
+PIN = rf"(?:[a-z0-9][a-z0-9._:/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?@)?{DIGEST}"
 NAME = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
 
 
@@ -48,8 +49,8 @@ def config(path):
     if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - {"port"}:
         raise ValueError("invalid deployment configuration keys")
     for key in ("service_image", "browser_image"):
-        matching(data[key], PIN, f"{key} must be a repository image pinned by SHA-256 digest")
-    if data["service_image"].split("@")[1] == data["browser_image"].split("@")[1]:
+        matching(data[key], PIN, f"{key} must be a repository digest or full local SHA-256 image ID")
+    if data["service_image"].split("@")[-1] == data["browser_image"].split("@")[-1]:
         raise ValueError("service and browser need separate image digests")
     matching(data["router_namespace"], NAME, "invalid router namespace")
     matching(data["uplink"], NAME, "invalid uplink interface")
@@ -142,14 +143,27 @@ class Launcher:
         version = self.docker("version", "--format", "{{.Server.Version}}")
         if not re.match(r"[0-9]+\.", version) or int(version.split(".")[0]) < 28:
             raise ValueError("Docker Engine 28 or newer is required for loopback publication")
+        self.verify_images()
+        self.verify_router()
+
+    def verify_images(self):
+        image_ids = set()
         for image in (self.cfg.service_image, self.cfg.browser_image):
             details = json.loads(self.docker("image", "inspect", image))[0]
-            if image.split("@")[1] not in {ref.split("@")[-1] for ref in details["RepoDigests"] or []}:
+            image_id = matching(details["Id"], DIGEST, "Docker returned an invalid image ID")
+            if "@" in image:
+                configured_digest = image.split("@")[1]
+                local_digests = {ref.split("@")[-1] for ref in details["RepoDigests"] or []}
+                available = configured_digest in local_digests
+            else:
+                available = image_id == image
+            if not available:
                 raise ValueError("approved image digest is unavailable locally")
             if details["Os"] != "linux" or details["Config"].get("Volumes"):
                 raise ValueError("images must be Linux images without implicit volumes")
-
-        self.verify_router()
+            image_ids.add(image_id)
+        if len(image_ids) != 2:
+            raise ValueError("service and browser must resolve to different image IDs")
 
     def verify_router(self):
         if (NETNS / self.cfg.router_namespace).stat() in (

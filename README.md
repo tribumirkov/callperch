@@ -37,9 +37,10 @@ trusted checkout. The launcher is the foreground supervisor for both roles.
    Set `dns` to direct public IPv4 resolvers outside the denied prefixes.
 3. Put the **two separately approved platform image digests** in the config
    and load the referenced images into the local daemon before launch. The
-   launcher requires repository references ending in `@sha256:<64 hex digits>`
-   and uses `--pull=never`. Approval of the exact images and their packages
-   happens before provisioning. Each image supplies
+   launcher uses `--pull=never` and verifies the configured repository
+   references. For a build from a fresh clone, use the full local
+   `sha256:<64 hex digits>` image IDs returned by `docker image inspect` after
+   those exact images pass the same checks. Each image supplies
    `/usr/local/bin/callperch` and declares zero image volumes. The browser
    image also supplies `/bin/sh`, `sleep`, a sandbox-capable
    `/usr/bin/chromium`, and the local browser runtime dependencies. Supply its

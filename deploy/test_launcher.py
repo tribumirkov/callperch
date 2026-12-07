@@ -29,7 +29,7 @@ class LauncherTest(unittest.TestCase):
     def test_require_pins_explicit_local_ranges_and_safe_paths(self):
         self.assertEqual(self.settings().port, 8080)
         for key, value in (
-            ("service_image", "callperch:latest"), ("browser_image", "sha256:" + "5" * 64),
+            ("service_image", "callperch:latest"), ("browser_image", "sha256:1234"),
             ("browser_image", self.data["service_image"]), ("local_prefixes", None),
             ("dns", ["127.0.0.11"]), ("dns", ["::1"]), ("dns", ["192.168.10.1"]),
             ("service_env_file", "/root/path,dst=/oops"), ("uplink", "lo"),
@@ -37,6 +37,32 @@ class LauncherTest(unittest.TestCase):
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.settings(**{key: value})
+
+    def test_require_the_exact_local_image_ids_or_registry_references(self):
+        service_id = "sha256:" + "1" * 64
+        browser_id = "sha256:" + "2" * 64
+        launcher = Launcher(self.settings(service_image=service_id, browser_image=browser_id))
+
+        def image(image_id, refs=None):
+            return json.dumps([{"Id": image_id, "RepoDigests": refs, "Os": "linux", "Config": {}}])
+
+        with patch.object(launcher, "docker", side_effect=[image(service_id), image(browser_id)]):
+            launcher.verify_images()
+        with (patch.object(launcher, "docker", side_effect=[image(browser_id)]),
+              self.assertRaisesRegex(ValueError, "digest is unavailable locally")):
+            launcher.verify_images()
+
+        service_ref = self.data["service_image"]
+        browser_ref = self.data["browser_image"]
+        launcher = Launcher(self.settings())
+        with patch.object(launcher, "docker", side_effect=[
+            image(service_id, [service_ref]), image(browser_id, [browser_ref]),
+        ]):
+            launcher.verify_images()
+        with (patch.object(launcher, "docker", side_effect=[
+            image(service_id, [service_ref]), image(service_id, [browser_ref]),
+        ]), self.assertRaisesRegex(ValueError, "different image IDs")):
+            launcher.verify_images()
 
     def test_container_arguments_and_start_order(self):
         launcher = Launcher(self.settings(journal_directory=str(self.root)))
