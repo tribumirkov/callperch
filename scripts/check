@@ -60,4 +60,15 @@ print(executable)
                 }
             '
     done
+
+    # Give the fixture an offline routing namespace and a disposable /run.
+    # Named namespace handles and traffic never reach the host network.
+    sudo unshare --mount --net --propagation private sh -ec '
+        mount -t tmpfs tmpfs /run
+        # The unprivileged probes need a traversable path on CI runners.
+        install -d -m 0755 /run/callperch-fixture
+        cp -R -- deploy /run/callperch-fixture/
+        cd /run/callperch-fixture
+        python3 -B deploy/egress/fixture.py
+    '
 fi

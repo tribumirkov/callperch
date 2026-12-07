@@ -1,0 +1,53 @@
+# The browser link is a dedicated routed veth, with no bridge peers.
+create table inet callperch_egress
+table inet callperch_egress {
+    set blocked {
+        type ipv4_addr
+        flags interval
+        elements = { $blocked }
+    }
+
+    chain from_browser {
+        meta nfproto != ipv4 counter drop comment "IPv6 or other non-IPv4"
+        ip saddr != $address counter drop
+        ip daddr @blocked counter drop comment "blocked destination"
+        fib daddr type != unicast counter drop comment "host or non-unicast route"
+        meta l4proto != { tcp, udp } counter drop
+    }
+
+    chain before_dnat {
+        type filter hook prerouting priority -150; policy accept;
+        iifname "$router_link" jump from_browser
+    }
+
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "$router_link" counter drop
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "$router_link" jump to_internet
+        oifname "$router_link" jump to_browser
+    }
+
+    chain to_internet {
+        oifname != "$uplink" counter drop comment "other network"
+        ct status dnat counter drop comment "destination NAT"
+        ip daddr @blocked counter drop
+        ct state { new, established } counter accept
+        counter drop
+    }
+
+    chain to_browser {
+        iifname "$uplink" ip daddr $address ct direction reply ct state { established, related } counter accept
+        counter drop
+    }
+
+    chain output {
+        type filter hook output priority -10; policy accept;
+        # Report a smaller path MTU for a tracked browser flow.
+        oifname "$router_link" ip daddr $address icmp type destination-unreachable icmp code frag-needed ct direction reply ct state related counter accept
+        oifname "$router_link" counter drop comment "other router output to browser"
+    }
+}
