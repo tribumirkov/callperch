@@ -18,9 +18,10 @@ use chromiumoxide::{
     cdp::js_protocol::runtime::{
         CallArgument, CallFunctionOnParams, EvaluateParams, ExecutionContextId, ReleaseObjectParams,
     },
+    error::CdpError,
     handler::HandlerConfig,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use http::Uri;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
@@ -105,11 +106,9 @@ impl ChromiumGuest {
             request_timeout: COMMAND_TIMEOUT,
             ..HandlerConfig::default()
         };
-        let (browser, mut handler) =
-            command(Browser::connect_with_config(endpoint, config)).await?;
+        let (browser, handler) = command(Browser::connect_with_config(endpoint, config)).await?;
         let connection = Connection(tokio::spawn(
-            async move { while let Some(Ok(_)) = handler.next().await {} }
-                .with_subscriber(NoSubscriber::default()),
+            drive_browser(handler).with_subscriber(NoSubscriber::default()),
         ));
         let context = command(browser.execute(CreateBrowserContextParams {
             dispose_on_detach: Some(true),
@@ -315,9 +314,32 @@ async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
     .map_err(|_| PageError::Timeout)?
 }
 
-async fn command<T>(
-    future: impl Future<Output = Result<T, chromiumoxide::error::CdpError>>,
-) -> Result<T, PageError> {
+async fn drive_browser(mut events: impl Stream<Item = Result<(), CdpError>> + Unpin) {
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(()) => {}
+            // Chromium can add request metadata that the driver's CDP schema
+            // cannot decode. The guest adapter does not use this notification.
+            Err(CdpError::InvalidMessage(raw, _)) if is_request_metadata(&raw) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn is_request_metadata(raw: &str) -> bool {
+    let Ok(Value::Object(message)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    message.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSentExtraInfo")
+        && !message.contains_key("id")
+        && message.get("params").is_some_and(Value::is_object)
+        && message
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+}
+
+async fn command<T>(future: impl Future<Output = Result<T, CdpError>>) -> Result<T, PageError> {
     // The driver traces raw CDP traffic, including malformed messages.
     timeout(
         COMMAND_TIMEOUT,
@@ -326,7 +348,7 @@ async fn command<T>(
     .await
     .map_err(|_| PageError::Timeout)?
     .map_err(|error| match error {
-        chromiumoxide::error::CdpError::Timeout => PageError::Timeout,
+        CdpError::Timeout => PageError::Timeout,
         _ => PageError::SessionLost,
     })
 }

@@ -12,6 +12,40 @@ async fn initial_document_waits_through_loading_and_context_replacement() {
     assert!(replies.next().is_none());
 }
 
+#[tokio::test]
+async fn browser_handler_skips_unsupported_request_metadata_before_a_reply() {
+    let invalid = |raw: &str| {
+        CdpError::InvalidMessage(
+            raw.into(),
+            serde_json::from_str::<String>("{}").unwrap_err(),
+        )
+    };
+    let mut handler = futures_util::stream::iter([
+        Err(invalid(
+            r#"{"method":"Network.requestWillBeSentExtraInfo","sessionId":"tab","params":{"newField":"synthetic"}}"#,
+        )),
+        Ok(()),
+        Err(invalid(
+            r#"{"method":"Page.frameNavigated","sessionId":"tab","params":{}}"#,
+        )),
+        Err(CdpError::Timeout),
+    ]);
+    drive_browser(&mut handler).await;
+    assert!(matches!(handler.next().await, Some(Err(CdpError::Timeout))));
+}
+
+#[test]
+fn request_metadata_must_be_an_attached_notification() {
+    for raw in [
+        r#"{"id":1,"method":"Network.requestWillBeSentExtraInfo","sessionId":"tab","params":{}}"#,
+        r#"{"method":"Network.requestWillBeSentExtraInfo","params":{}}"#,
+        r#"{"method":"Network.requestWillBeSentExtraInfo","sessionId":"tab","params":null}"#,
+        r#"{"method":"Network.requestWillBeSentExtraInfo"#,
+    ] {
+        assert!(!is_request_metadata(raw), "{raw}");
+    }
+}
+
 #[test]
 fn private_browser_endpoint_only() {
     for endpoint in [
