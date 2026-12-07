@@ -1,27 +1,18 @@
 use axum::{
     Json,
-    extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
-    middleware::Next,
+    extract::State,
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::journal::{CaptureId, TranscriptRead, TranscriptSnapshot};
-
-use super::{
-    Api, ApiError, CapturePath, capture_id,
-    metadata::{reason_code, timestamp},
+use crate::{
+    journal::{CaptureId, TranscriptRead, TranscriptSnapshot},
+    observability::reason_code,
 };
 
-pub(super) async fn no_store(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
+use super::{Api, ApiError, CapturePath, capture_id, metadata::timestamp};
 
 pub(super) async fn download(
     State(api): State<Api>,

@@ -16,7 +16,7 @@ use axum::{
         DefaultBodyLimit, Path, Request, State,
         rejection::{JsonRejection, PathRejection},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -143,15 +143,16 @@ pub(crate) fn router_with_bearer(
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
-    let downloads = Router::new()
+    let private_reads = Router::new()
+        .route("/v1/metrics", get(metrics))
         .route(
             "/v1/captures/{capture_id}/transcript",
             get(transcript::download),
         )
         .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
-        .route_layer(middleware::from_fn(transcript::no_store));
+        .route_layer(middleware::from_fn(no_store));
     captures
-        .merge(downloads)
+        .merge(private_reads)
         .route("/healthz", get(|| async { probe(StatusCode::OK, "ok") }))
         .route("/readyz", get(ready))
         .with_state(api)
@@ -238,6 +239,26 @@ impl Api {
             .map_err(|_| UNAVAILABLE)?
             .map_err(|_| UNAVAILABLE)
     }
+}
+
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn metrics(State(api): State<Api>) -> Result<impl IntoResponse, ApiError> {
+    let counters = api
+        .journal(|journal, _| journal.operational_counters())
+        .await?;
+    Ok(Json(OperationalMetrics { counters }))
+}
+
+#[derive(Serialize)]
+struct OperationalMetrics {
+    counters: std::collections::BTreeMap<String, i64>,
 }
 
 async fn ready(State(api): State<Api>) -> Response {

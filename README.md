@@ -223,6 +223,48 @@ curl --fail-with-body --silent --show-error --request DELETE \
 An active cancellation returns HTTP 202 and can be polled until cleanup
 finishes. A queued cancellation or finalized erasure returns HTTP 204.
 
+## Operational metrics and lifecycle logs
+
+`GET /v1/metrics` returns JSON with a `counters` object. Use the same bearer
+credential as the capture API and scrape only on the private service interface.
+Responses carry `Cache-Control: no-store`. The read can succeed during recovery
+or shutdown while HTTP and SQLite are still available. See [OpenAPI](openapi.yaml)
+for the response contract.
+
+Counters are aggregate across the journal. Missing keys mean zero. Values
+saturate at the signed 64-bit maximum. Each update commits with its corresponding
+journal mutation, survives restarts on the same volume, and remains after capture
+or transcript deletion. Schema migration starts counters at zero without
+backfilling historical events. Scraping does not reset them. Journal schema 8
+requires a binary that supports schema 8, including when rolling back.
+
+| Counter | Recorded event |
+| --- | --- |
+| `join_failure.<reason>` | One accepted join failure, using the capture status reason code. Admission denial, policy block, identity challenge, admission timeout and lobby timeout remain distinct from launch and transcription preflight failures. |
+| `admission_window_missed` | One accepted schedule expired while still queued. A rejected scheduling request or retry adds nothing. |
+| `audio_readiness_timeout` | Admission succeeded and the run reached its audio-readiness deadline. |
+| `audio_dropped_runs` | An accepted capture end explicitly reported audio loss. |
+| `coverage_gap.audio_dropped`, `audio_dropped_ms` | One inserted audio-loss interval and its length on the audio timeline. Exact duplicate intervals add nothing. Overlapping intervals can contribute overlapping milliseconds. |
+| `transcript_turns`, `unattributed_turns` | One inserted transcript turn, with the second counter incremented if it has no attributed display name. Use the two counters to compute the fraction of turns without a name. |
+| `backend_preflight_failures` | Accepted join failure for transcription authorization, quota, preflight timeout, or backend unavailability. Local transcription configuration errors have their own join-failure reason. |
+| `backend_interrupted_runs` | An accepted capture end explicitly reported transcription failure. |
+| `coverage_gap.transcription_failed` | One inserted coverage interval for unavailable transcription. This measures missing coverage, including coverage lost to unusable turns. |
+| `finalization_published`, `finalization_timed_out` | One accepted publication decision (including partial or empty results) or one accepted finalization timeout. |
+| `finalization_latency_samples`, `finalization_latency_ms` | Number and sum of measured finalization durations. Each duration is whole milliseconds between the runner's monotonic observations of capture end and accepted publication or timeout. Hard-stop runs start the sample when the runner observes the stop. The sample excludes subsequent browser cleanup and journal commit time. Cancellation and restart recovery produce no sample. Divide the sum delta by the sample-count delta for mean latency. |
+| `browser_reaped` | One durable confirmation that the run's browser slot was fenced and stopped, including on recovery if cleanup was still required. |
+| `recovery_reaped` | One durable recovery or shutdown completion after fenced cleanup, including runs whose browser was already marked stopped. |
+
+Metrics describe separate stages and units. For example, one backend interruption
+can also leave a coverage gap, and one preflight failure appears in both its
+join-reason counter and the preflight subtotal. Stale or invalid observations,
+turn conflicts, and repeated pending cleanup polls do not increment counters.
+
+Lifecycle records go to stderr as one line with `event`, `capture_id`, `run_id`,
+and, where available, a categorical `reason`. They cover claim, browser start,
+lobby, admission, audio readiness, join or readiness failure, capture end,
+finalization, active cancellation, reaping, and recovery. Logging is limited to these accepted transitions. Runtime failures use a fixed
+categorical reason. Keep access to service logs private.
+
 ## Capture ID retention
 
 Use a fresh random capture ID for each new request. An accepted ID keeps its
