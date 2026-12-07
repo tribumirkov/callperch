@@ -1,0 +1,318 @@
+openapi: 3.1.1
+info:
+  title: Callperch private capture API
+  version: '1'
+  description: Schedule a visible meeting guest and retrieve its temporary transcript.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - Bearer: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: The HTTP process can answer requests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+              example: {status: ok}
+  /readyz:
+    get:
+      operationId: getReadiness
+      security: []
+      responses:
+        '200':
+          description: Recovery has completed and the scheduling journal is writable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+              example: {status: ready}
+        '503':
+          description: Recovery, shutdown, or journal availability prevents readiness.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+              example: {status: not_ready}
+  /v1/captures/{capture_id}:
+    parameters:
+      - $ref: '#/components/parameters/CaptureId'
+    put:
+      operationId: scheduleCapture
+      description: >
+        Use a fresh UUIDv4 per capture. Reuse that ID and the original request
+        after an uncertain response. A schedule or link change requires
+        cancelling the original capture and using a fresh ID. The JSON body is
+        limited to 32 KiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleRequest'
+      responses:
+        '200':
+          description: The matching request was already accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureStatus'
+        '202':
+          description: The schedule was durably accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureStatus'
+        '400':
+          description: Invalid ID, request, provider URL, timestamp, or scheduling window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {reason: admission_window_missed}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The capture ID has a different request, is revoked, or the reservation overlaps.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {reason: schedule_conflict}
+        '413':
+          description: The request body exceeds the accepted size.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {reason: body_too_large}
+        '429':
+          $ref: '#/components/responses/CapacityExhausted'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      operationId: getCapture
+      responses:
+        '200':
+          description: Capture metadata, including a revocation marker if present.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureStatus'
+        '400':
+          $ref: '#/components/responses/InvalidId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: cancelOrEraseCapture
+      description: >
+        Revoke an unseen ID, cancel a scheduled or active capture, or erase
+        an available transcript. An active cancellation revokes result delivery
+        before cleanup. Poll capture status for browser shutdown.
+      responses:
+        '202':
+          description: Revocation was committed and active browser cleanup continues.
+        '204':
+          description: The capture was cancelled, erased, already terminal, or revoked.
+        '400':
+          $ref: '#/components/responses/InvalidId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/CapacityExhausted'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/captures/{capture_id}/transcript:
+    parameters:
+      - $ref: '#/components/parameters/CaptureId'
+    get:
+      operationId: downloadTranscript
+      description: >
+        Poll capture status until result_status is available. The response is
+        immutable during the handoff window and carries Cache-Control no-store.
+        The transcript expires 24 hours after publication and can be erased sooner.
+      responses:
+        '200':
+          description: A complete or partial transcript is available.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transcript'
+        '400':
+          $ref: '#/components/responses/InvalidId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The result is pending or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {reason: transcript_pending}
+        '410':
+          description: The transcript has expired, been erased, or was revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example: {reason: transcript_expired}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    Bearer: {type: http, scheme: bearer}
+  parameters:
+    CaptureId:
+      name: capture_id
+      in: path
+      required: true
+      description: A caller-generated RFC 4122 UUIDv4.
+      schema: {type: string, format: uuid}
+  responses:
+    InvalidId:
+      description: The ID is malformed or is not an RFC 4122 UUIDv4.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {reason: invalid_capture_id}
+    Unauthorized:
+      description: The bearer credential is missing or invalid.
+      headers:
+        WWW-Authenticate:
+          schema: {type: string, const: Bearer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {reason: unauthorized}
+    NotFound:
+      description: The ID is unknown or its retained metadata was retired.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {reason: capture_not_found}
+    CapacityExhausted:
+      description: The queue or the applicable capture ID pool is full.
+      headers:
+        Retry-After:
+          description: Seconds before retrying.
+          schema: {type: integer, minimum: 1}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {reason: capacity_exhausted}
+    Unavailable:
+      description: The service could not complete the journal operation. Retry with the same ID.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {reason: service_unavailable}
+  schemas:
+    Probe:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, enum: [ok, ready, not_ready]}
+    Error:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          description: A machine-readable error category. Use the HTTP status for unknown categories.
+    ScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [meeting_url, join_at, stop_at]
+      properties:
+        meeting_url:
+          type: string
+          format: uri
+          description: A supported HTTPS Google Meet or Microsoft Teams join URL.
+        join_at:
+          type: string
+          format: date-time
+          description: Earliest join time. Offsets are normalized to UTC at millisecond precision.
+        join_by:
+          type: [string, 'null']
+          format: date-time
+          description: Admission deadline. Omission uses the server default window.
+        stop_at:
+          type: string
+          format: date-time
+          description: Hard stop strictly after the admission deadline and at most 59 minutes after join_at.
+    CaptureStatus:
+      type: object
+      required: [capture_id, provider, status, result_status, browser_state]
+      properties:
+        capture_id: {type: string, format: uuid}
+        provider: {enum: [google_meet, microsoft_teams, null]}
+        status:
+          enum: [scheduled, joining, waiting_for_admission, capturing, finalizing, cancelling, completed, partial, failed, cancelled, revoked]
+        result_status: {enum: [pending, available, none, erased, expired]}
+        browser_state: {enum: [not_started, running, stopping, stopped]}
+        reason: {type: string}
+        join_at: {type: string, format: date-time}
+        join_by: {type: string, format: date-time}
+        stop_at: {type: string, format: date-time}
+    Transcript:
+      type: object
+      required: [capture_id, status, source, timestamp_basis, capture_started_at, capture_ended_at, finalized_at, expires_at, coverage_gaps, segments]
+      properties:
+        capture_id: {type: string, format: uuid}
+        status: {enum: [completed, partial]}
+        reason: {type: string}
+        source: {type: string, const: meeting_audio}
+        timestamp_basis: {type: string, const: captured_audio}
+        capture_started_at: {type: [string, 'null'], format: date-time}
+        capture_ended_at: {type: [string, 'null'], format: date-time}
+        finalized_at: {type: [string, 'null'], format: date-time}
+        expires_at: {type: string, format: date-time}
+        coverage_gaps:
+          type: array
+          items: {$ref: '#/components/schemas/Gap'}
+        segments:
+          type: array
+          items: {$ref: '#/components/schemas/Segment'}
+    Gap:
+      type: object
+      required: [start_ms, end_ms, reason]
+      properties:
+        start_ms: {type: integer, minimum: 0}
+        end_ms: {type: integer, minimum: 1}
+        reason: {enum: [audio_dropped, transcription_failed]}
+    Segment:
+      type: object
+      description: Time ranges use milliseconds from the start of captured audio.
+      required: [sequence, start_ms, end_ms, speaker, text]
+      properties:
+        sequence: {type: integer, minimum: 1}
+        start_ms: {type: integer, minimum: 0}
+        end_ms: {type: integer, minimum: 1}
+        speaker:
+          description: An attributable speaker, or null when no identity can be established.
+          oneOf:
+            - $ref: '#/components/schemas/Speaker'
+            - type: 'null'
+        text: {type: string}
+    Speaker:
+      type: object
+      required: [id, display_name]
+      properties:
+        id:
+          type: string
+          description: Capture-local identity. Distinct participants can share a display name.
+        display_name: {type: [string, 'null']}

@@ -11,6 +11,8 @@ pub use realtime::{Realtime, RealtimeSocket, WireError, WireMessage};
 pub(crate) const MODEL: &str = "gpt-live-transcribe";
 /// Change when the same model would be run with an incompatible adapter configuration.
 pub(crate) const BACKEND_REVISION: &str = "openai-realtime-v1";
+/// The backend allows 60 minutes. Reserve a minute for connection and final drain.
+pub(crate) const MAX_SCHEDULE_MS: i64 = 59 * 60 * 1_000;
 
 /// Session-local identity assigned in client commit order, starting at zero.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

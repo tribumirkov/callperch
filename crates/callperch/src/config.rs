@@ -20,7 +20,7 @@ use crate::{
     journal::{Journal, JournalError},
     meeting_link::{MeetingLinkCodec, hex_digit},
     runner::Limits,
-    transcription::MODEL,
+    transcription::{MAX_SCHEDULE_MS, MODEL},
 };
 
 const API_TOKEN: &str = "CALLPERCH_API_TOKEN";
@@ -124,6 +124,10 @@ impl Config {
 
         let bind = setting(&get, BIND, SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)))?;
         let defaults = SchedulePolicy::default();
+        let max_meeting_ms = setting(&get, MAX_MEETING_MS, defaults.max_meeting_ms)?;
+        if max_meeting_ms > MAX_SCHEDULE_MS {
+            return Err(ConfigError::Invalid(MAX_MEETING_MS));
+        }
         let schedule = SchedulePolicy {
             default_admission_ms: setting(
                 &get,
@@ -132,7 +136,7 @@ impl Config {
             )?,
             max_admission_ms: setting(&get, MAX_ADMISSION_MS, defaults.max_admission_ms)?,
             future_horizon_ms: setting(&get, FUTURE_HORIZON_MS, defaults.future_horizon_ms)?,
-            max_meeting_ms: setting(&get, MAX_MEETING_MS, defaults.max_meeting_ms)?,
+            max_meeting_ms,
             finalization_ms: setting(&get, FINALIZATION_MS, defaults.finalization_ms)?,
             teardown_ms: setting(&get, TEARDOWN_MS, defaults.teardown_ms)?,
         };
@@ -300,6 +304,17 @@ mod tests {
                 ConfigError::Invalid(STT_MODEL)
             );
         }
+    }
+
+    #[test]
+    fn maximum_meeting_fits_within_the_realtime_session() {
+        let allowed = MAX_SCHEDULE_MS.to_string();
+        let too_long = (MAX_SCHEDULE_MS + 1).to_string();
+        assert!(fixture(&[(MAX_MEETING_MS, Some(&allowed))]).is_ok());
+        assert_eq!(
+            fixture(&[(MAX_MEETING_MS, Some(&too_long))]).unwrap_err(),
+            ConfigError::Invalid(MAX_MEETING_MS)
+        );
     }
 
     #[test]

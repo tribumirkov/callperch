@@ -143,7 +143,7 @@ the same accepted request returns that capture's status.
 | `CALLPERCH_DEFAULT_ADMISSION_MS` | 300000 (5 minutes). |
 | `CALLPERCH_MAX_ADMISSION_MS` | 600000 (10 minutes). |
 | `CALLPERCH_FUTURE_HORIZON_MS` | 604800000 (7 days). |
-| `CALLPERCH_MAX_MEETING_MS` | 2700000 (45 minutes). |
+| `CALLPERCH_MAX_MEETING_MS` | 2700000 (45 minutes), capped at 3540000 (59 minutes) to reserve time for Realtime finalization. |
 | `CALLPERCH_FINALIZATION_MS` | 120000 (2 minutes). |
 | `CALLPERCH_TEARDOWN_MS` | 30000 (30 seconds). |
 | `CALLPERCH_STARTUP_CLEANUP_MS` | 30000 (30 seconds) to confirm cleanup of a previous run. |
@@ -171,6 +171,10 @@ cleanup budget must cover TERM grace, KILL verification, and 50 ms for polling.
 | `CALLPERCH_BROWSER_AUDIO_READINESS_MS` | 15000 to observe incoming audio readiness after admission. |
 
 ## Schedule and retrieve a capture
+
+The [OpenAPI contract](openapi.yaml) describes request and response schemas,
+status codes, and authentication. The [versioned transcript fixtures](crates/callperch/tests/fixtures/v1)
+show completed, partial, and legacy transcript fields exercised by HTTP tests.
 
 Arrange participant notice and use a supported meeting you are authorized to
 capture. Save a request in `capture.json` with a `meeting_url` and future UTC
