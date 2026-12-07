@@ -46,7 +46,8 @@ mkdir -p -- "$cache"
 cache=$(cd -- "$cache" && pwd)
 docker image save --output "$archive" "$image"
 python3 "$root/deploy/images/archive-identity.py" "$evidence" | tee "$evidence/identity.json"
-docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+# The archive and cache are private to the invoking host user.
+docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=bind,src=$archive,dst=/candidate.tar,readonly" \
     --mount "type=bind,src=$cache,dst=/cache" \
     "$trivy" --cache-dir /cache image --config '' \
