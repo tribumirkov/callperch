@@ -937,6 +937,91 @@ fn expiry_is_exact_and_persists_across_reopen_even_if_clock_moves_back() {
 }
 
 #[test]
+fn expiry_and_erase_scrub_checkpointed_transcript_cells() {
+    const TEXT: &str = "Synthetic transcript cell sentinel ab13c8f2";
+    const NAME: &str = "Synthetic display name sentinel 9d482e7b";
+
+    for erase in [false, true] {
+        let db = FileDb::new();
+        let mut writer = db.open();
+        let run = start_capture(&mut writer);
+        writer
+            .write_turn(
+                id(1),
+                run,
+                &TranscriptTurn {
+                    text: TEXT.into(),
+                    speaker: Some(Speaker {
+                        id: "synthetic-speaker".into(),
+                        display_name: Some(NAME.into()),
+                    }),
+                    ..turn(1, 0, 2)
+                },
+            )
+            .unwrap();
+        end_capture(&mut writer, run);
+        writer
+            .finalize(id(1), run, PUBLISH, || UtcMillis(30))
+            .unwrap();
+        writer.recover_reaped(id(1), run, || UtcMillis(31)).unwrap();
+        accept(&mut writer, 2, 40, 2);
+        let queued = writer.status(id(2)).unwrap();
+
+        let inspector = rusqlite::Connection::open(db.path()).unwrap();
+        let checkpointed_bytes = || {
+            // Fixture only. Inspect the main database after all frames have
+            // been applied, without relying on what last-close cleanup does.
+            let result: (i64, i64, i64) = inspector
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(result, (0, 0, 0));
+            fs::read(db.path()).unwrap()
+        };
+        let contains = |bytes: &[u8], marker: &str| {
+            bytes
+                .windows(marker.len())
+                .any(|cell| cell == marker.as_bytes())
+        };
+        let before = checkpointed_bytes();
+        assert!(contains(&before, TEXT));
+        assert!(contains(&before, NAME));
+
+        // Reopening covers the connection-local setting on an existing v7
+        // journal. Use the same entry points as the runner and HTTP DELETE.
+        drop(writer);
+        let mut writer = db.open();
+        assert_eq!(writer.status(id(2)).unwrap(), queued);
+        let now = if erase { 32 } else { 86_400_030 };
+        assert!(matches!(
+            writer
+                .read_transcript(id(1), || UtcMillis(now - 1))
+                .unwrap(),
+            TranscriptRead::Available(_)
+        ));
+        let expected = if erase {
+            assert_eq!(
+                writer.delete(id(1), || UtcMillis(now), POLICY).unwrap(),
+                DeleteOutcome::AlreadyTerminal
+            );
+            TranscriptRead::Erased
+        } else {
+            assert_eq!(writer.sweep_expired(|| UtcMillis(now)).unwrap(), 1);
+            TranscriptRead::Expired
+        };
+        assert_eq!(
+            writer.read_transcript(id(1), || UtcMillis(now)).unwrap(),
+            expected
+        );
+        assert_eq!(stored_turns(&db), 0);
+        let after = checkpointed_bytes();
+        assert!(!contains(&after, TEXT));
+        assert!(!contains(&after, NAME));
+    }
+}
+
+#[test]
 fn retries_and_deletes_at_the_deadline_keep_an_expired_result() {
     for retry_first in [true, false] {
         let db = FileDb::new();
@@ -1137,7 +1222,9 @@ fn retirement_waits_for_queue_slot_and_result_lease() {
     journal.write_turn(id(1), run, &turn(1, 0, 2)).unwrap();
 
     let late = || UtcMillis(RETRY_WINDOW + 120);
+    assert_eq!(journal.sweep_expired(late).unwrap(), 0);
     assert_eq!(journal.sweep_ids(late, POLICY).unwrap(), 0);
+    assert_eq!(stored_turns(&db), 1);
     assert_eq!(journal.active_capture().unwrap().unwrap().id, id(1));
     assert!(matches!(
         journal.status(id(2)).unwrap(),

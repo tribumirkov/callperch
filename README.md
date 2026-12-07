@@ -118,14 +118,61 @@ confirming both roles and their network resources are gone, remove the stale
 socket or move the retired lease aside for inspection. Use a fresh control
 directory on the next launch. Never restart an individual container or reuse
 a previous keeper. Use the same encrypted journal mount and key for
-same-volume recovery. An upgrade or rollback uses the same full stop/start
-sequence with approved digests and a compatible journal schema.
+same-volume recovery.
 
 Every accepted schedule records the model and transcription configuration
 revision. Drain or cancel queued captures before replacing an incompatible
 revision. A due capture whose revision is unavailable fails with
 `transcription_configuration_unavailable` before Chromium launches. Retrying
 the same accepted request returns that capture's status.
+
+### Same-volume upgrade and rollback
+
+Pause new submissions and retries at the caller. Let an active capture finish
+and release its browser slot, or cancel it and confirm cleanup. Schedule the
+stop/start window around queued admission deadlines. Stop the foreground
+launcher and confirm that both roles are gone before starting the approved
+replacement digests with the same encrypted journal mount, files, and journal
+key. Keep the database and any SQLite sidecars together. Wait for readiness
+before resuming submissions. Same-volume recovery preserves queued jobs that
+still have time to join and results with unexpired leases. Admission and
+transcript deadlines continue to elapse during downtime. If a crash left a
+claimed run, startup verifies browser cleanup before recovering the claim as
+interrupted, preserving committed text as a partial result where possible.
+
+The current journal schema is v8. Synthetic same-volume fixtures exercise
+forward migration of historical queued, claimed, and published state,
+including preservation of the original transcript expiry. A rollback can
+reuse the volume when the approved older build supports the on-disk schema
+and queued transcription revisions. A build supporting only v7 or earlier
+rejects v8. For an incompatible rollback, use compatible forward recovery or
+the replacement-volume procedure below. Revalidate the exact image digests
+and exercise deployment rollback before using them.
+
+### Replacement volume after loss or incompatible rollback
+
+1. Pause scheduling and disable automatic retries and replay at the caller.
+   If the current volume is usable, keep the current service available for
+   a controlled drain. Let approved active work finish or cancel it and
+   confirm cleanup, reconcile or cancel queued captures, and retrieve any
+   needed unexpired results into caller-owned storage under its retention
+   policy. If the volume was lost, treat outstanding outcomes as unknown
+   until reconciled and expect unavailable results.
+2. Stop and fence the old installation. Confirm the old launcher, service,
+   and browser are gone and that no other installation can still launch
+   the old jobs. Follow launcher recovery above if the lease is retained.
+   Keep the old volume isolated if it still exists. Start the approved
+   compatible digests on a fresh encrypted journal volume, with submissions
+   still paused.
+3. Use the caller's records to reconcile accepted and cancelled work,
+   including requests whose acceptance reply might have been lost. The
+   replacement has no schedules, results, active claims, or ID and
+   revocation markers. Do not replay old requests, even if they still have
+   a valid admission window. Obtain explicit operator approval for each
+   capture that should run on the replacement. Submit it with a fresh ID,
+   valid future window, and current participant notice. Keep unresolved or
+   cancelled jobs suppressed. Resume normal acceptance only after the
+   operator approves the reconciliation and the replacement is ready.
 
 ## Private API configuration
 
@@ -262,8 +309,43 @@ turn conflicts, and repeated pending cleanup polls do not increment counters.
 Lifecycle records go to stderr as one line with `event`, `capture_id`, `run_id`,
 and, where available, a categorical `reason`. They cover claim, browser start,
 lobby, admission, audio readiness, join or readiness failure, capture end,
-finalization, active cancellation, reaping, and recovery. Logging is limited to these accepted transitions. Runtime failures use a fixed
-categorical reason. Keep access to service logs private.
+finalization, active cancellation, reaping, and recovery. Runtime failures
+use a fixed categorical reason. Keep access to service logs private.
+
+## Transcript deletion and storage
+
+Reads enforce the 24-hour lease at the exact expiry timestamp using service
+UTC. At or after that timestamp, the API withholds the transcript even if a
+background sweep has yet to reach it. Successful finalized erasure removes
+the payload in the journal transaction before acknowledging the request.
+The runner sweeps at startup and nominally every 60 seconds, up to 64
+expired results per pass. It leaves running captures alone. Backlog, slow
+or failed writes, and downtime can delay on-disk cleanup. There is no sweep
+while stopped, and a later start resumes sweeps against the original
+deadlines. Text-free capture metadata has its own retention rules below.
+
+Each journal connection enables SQLite `secure_delete=ON`. When journal writes
+delete or replace ordinary table cells, SQLite scrubs their freed content
+in the resulting database pages. This applies to subsequent writes,
+including expiry and erasure. Previously freed space can retain old bytes
+until overwritten. In WAL mode the changed pages reach the main
+database through a checkpoint. Earlier page images can remain in the main
+file until checkpointed, and in the WAL after checkpointing until overwritten
+or the file is truncated or removed. Callperch uses SQLite's automatic
+checkpoints and ordinary connection close. WAL space can grow while readers
+delay checkpoint progress after the automatic threshold is reached. On ordinary last-connection
+close, SQLite normally checkpoints and removes the WAL and shared-memory
+sidecars. An unclean shutdown can leave them for recovery. Never manually
+unlink either sidecar to force cleanup.
+[SQLite secure deletion](https://www.sqlite.org/pragma.html#pragma_secure_delete) · [SQLite WAL](https://www.sqlite.org/wal.html)
+
+Use an encrypted volume for the journal directory, including its sidecars.
+Volume encryption protects data at rest while locked, while the journal key
+separately protects stored meeting links. Exclude the whole journal volume
+and browser profiles from routine backups, snapshots, replication, and
+diagnostic bundles. The retention guarantees apply to API reads and SQLite
+payloads. Filesystem copies, snapshots, SSD remapping, and underlying storage
+may retain old blocks. The caller manages copies already downloaded.
 
 ## Capture ID retention
 
