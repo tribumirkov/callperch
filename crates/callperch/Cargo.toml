@@ -29,6 +29,7 @@ chromiumoxide = { version = "=0.9.1", default-features = false }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+tempfile = "=3.27.0"
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
