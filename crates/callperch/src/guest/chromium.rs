@@ -45,6 +45,7 @@ use super::{
 use crate::meeting_link::MeetingLink;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(18);
 const DOCUMENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SCRIPT: &str = include_str!("chromium/guest.js");
 const DOCUMENT_READY: &str = "function () { return location.href !== 'about:blank' && document.body !== null && document.readyState !== 'loading'; }";
@@ -110,7 +111,9 @@ impl ChromiumGuest {
             ignore_https_errors: false,
             ignore_invalid_messages: false,
             viewport: None,
-            request_timeout: COMMAND_TIMEOUT,
+            // The controller bounds each command separately. The driver must
+            // allow the initial provider request to use its navigation budget.
+            request_timeout: INITIAL_NAVIGATION_TIMEOUT,
             ..HandlerConfig::default()
         };
         let (browser, handler) = command(Browser::connect_with_config(endpoint, config)).await?;
@@ -146,9 +149,12 @@ impl ChromiumGuest {
             json!(teams_handoff.as_ref().map(teams::Handoff::passcode)),
         );
         command(page.execute(AddScriptToEvaluateOnNewDocumentParams::new(source))).await?;
-        let navigation = command(page.execute(NavigateParams::new(meeting.as_str())))
-            .await?
-            .result;
+        let navigation = command_with_timeout(
+            INITIAL_NAVIGATION_TIMEOUT,
+            page.execute(NavigateParams::new(meeting.as_str())),
+        )
+        .await?
+        .result;
         if navigation.error_text.is_some() || navigation.is_download == Some(true) {
             return Err(PageError::NavigationFailed);
         }
@@ -371,7 +377,7 @@ async fn document_ready(session: &Session) -> Result<bool, PageError> {
 async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
     mut probe: impl FnMut() -> F,
 ) -> Result<(), PageError> {
-    timeout(COMMAND_TIMEOUT, async {
+    timeout(INITIAL_NAVIGATION_TIMEOUT, async {
         loop {
             match probe().await {
                 Ok(true) => return Ok(()),
@@ -411,22 +417,27 @@ fn is_request_metadata(raw: &str) -> bool {
 }
 
 async fn command<T>(future: impl Future<Output = Result<T, CdpError>>) -> Result<T, PageError> {
+    command_with_timeout(COMMAND_TIMEOUT, future).await
+}
+
+async fn command_with_timeout<T>(
+    limit: Duration,
+    future: impl Future<Output = Result<T, CdpError>>,
+) -> Result<T, PageError> {
     // The driver traces raw CDP traffic, including malformed messages.
-    timeout(
-        COMMAND_TIMEOUT,
-        future.with_subscriber(NoSubscriber::default()),
-    )
-    .await
-    .map_err(|_| PageError::Timeout)?
-    .map_err(|error| match error {
-        CdpError::Timeout => PageError::Timeout,
-        CdpError::Chrome(error)
-            if error.code == -32000 && error.message == "Cannot find context with specified id" =>
-        {
-            PageError::DocumentReplaced
-        }
-        _ => PageError::SessionLost,
-    })
+    timeout(limit, future.with_subscriber(NoSubscriber::default()))
+        .await
+        .map_err(|_| PageError::Timeout)?
+        .map_err(|error| match error {
+            CdpError::Timeout => PageError::Timeout,
+            CdpError::Chrome(error)
+                if error.code == -32000
+                    && error.message == "Cannot find context with specified id" =>
+            {
+                PageError::DocumentReplaced
+            }
+            _ => PageError::SessionLost,
+        })
 }
 
 async fn evaluate(

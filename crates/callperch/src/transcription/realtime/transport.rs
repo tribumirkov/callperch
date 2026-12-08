@@ -1,4 +1,4 @@
-use super::{MAX_EVENT_BYTES, Phase, Realtime, WireError, WireMessage};
+use super::{MAX_EVENT_BYTES, Phase, RATE, Realtime, WireError, WireMessage};
 use crate::transcription::{TurnId, TurnResult};
 use capture_core::audio::SampleInterval;
 use futures_util::{SinkExt, StreamExt};
@@ -105,6 +105,17 @@ impl RealtimeSocket {
     pub async fn commit(&mut self, interval: SampleInterval) -> Result<TurnId, WireError> {
         self.check_open()?;
         let (id, message) = self.adapter.commit(interval)?;
+        let samples = interval.samples();
+        // Realtime requires at least 100 ms on the wire, even at a source
+        // gap or the trailing edge. The turn keeps its captured sample range.
+        const MIN_COMMIT_SAMPLES: usize = RATE / 10;
+        let padding = MIN_COMMIT_SAMPLES.saturating_sub((samples.end - samples.start) as usize);
+        if padding != 0 {
+            self.send(Realtime::append_message(
+                &[0; MIN_COMMIT_SAMPLES][..padding],
+            ))
+            .await?;
+        }
         self.send(message).await?;
         Ok(id)
     }

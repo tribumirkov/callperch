@@ -141,6 +141,17 @@ async fn command(backend: &mut Backend) -> Value {
     serde_json::from_str(frame.to_text().unwrap()).unwrap()
 }
 
+async fn assert_short_commit(peer: &mut Backend) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let padding = command(peer).await;
+    assert_eq!(padding["type"], "input_audio_buffer.append");
+    assert_eq!(
+        STANDARD.decode(padding["audio"].as_str().unwrap()).unwrap(),
+        [0; (2400 - 48) * 2],
+    );
+    assert_eq!(command(peer).await["type"], "input_audio_buffer.commit");
+}
+
 async fn backend() -> (String, JoinHandle<Backend>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -417,10 +428,7 @@ async fn negotiated_capture_reports_loss_and_drains_committed_turns_after_end() 
         },
     )
     .await;
-    assert_eq!(
-        command(&mut backend).await["type"],
-        "input_audio_buffer.commit"
-    );
+    assert_short_commit(&mut backend).await;
     assert!(matches!(event(&mut events).await, Observation::Gap(gap)
         if gap.start_ms == 4 && gap.end_ms == 6));
     send(
@@ -725,10 +733,7 @@ async fn hard_stop_seals_tail_without_forwarding_additional_audio() {
             .await
             .is_err()
     );
-    assert_eq!(
-        command(&mut backend).await["type"],
-        "input_audio_buffer.commit"
-    );
+    assert_short_commit(&mut backend).await;
     text(
         &mut backend,
         json!({"type":"input_audio_buffer.committed","item_id":"a","previous_item_id":null}),

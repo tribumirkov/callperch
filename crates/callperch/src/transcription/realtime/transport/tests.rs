@@ -64,9 +64,18 @@ async fn read_turn(peer: &mut Peer) {
         receive(peer).await,
         json!({"type":"input_audio_buffer.append","audio":"NBL+/w=="})
     );
+    assert_padding(peer, 2398).await;
     assert_eq!(
         receive(peer).await,
         json!({"type":"input_audio_buffer.commit"})
+    );
+}
+
+async fn assert_padding(peer: &mut Peer, samples: usize) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    assert_eq!(
+        receive(peer).await,
+        json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0; samples * 2])})
     );
 }
 

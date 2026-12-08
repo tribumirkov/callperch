@@ -188,10 +188,7 @@ impl Run {
     }
 
     async fn finish_turn(&mut self, job: &Job) {
-        assert_eq!(
-            command(&mut self.wire).await["type"],
-            "input_audio_buffer.commit"
-        );
+        assert_short_commit(&mut self.wire).await;
         text(
             &mut self.wire,
             json!({
