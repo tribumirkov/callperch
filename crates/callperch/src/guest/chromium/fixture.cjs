@@ -416,6 +416,26 @@ function lightTeamsPrejoin() {
     assert.equal(pendingAdmission.nodes[0].enabled, false);
     assert.equal(apply(pendingAdmission, 0, "submit"), false);
     lightTrace.push({stage: "lobby", snapshot: pendingAdmission});
+
+    const roomToolbar = new Element({role: "toolbar"});
+    const hangup = new Button({id: "hangup-button"});
+    const inRoomCamera = new Button({id: "video-button"});
+    const inRoomMic = new Button({id: "mic-button"});
+    inRoomMic.disabled = true;
+    const roomMain = new Element({role: "main"});
+    roomMain.append(new Button({id: "mic-button"}));
+    roomToolbar.append(hangup, wrap(inRoomCamera, 1), wrap(inRoomMic, 1));
+    body.children = [];
+    body.append(wrap(roomToolbar, 6), wrap(roomMain, 6), new Element({role: "toolbar"}));
+    const room = observe();
+    assert.equal(room.nodes[0].label, "You've joined the meeting");
+    assert.equal(apply(room, 0, "submit"), false);
+    lightTrace.push({stage: "room", snapshot: room});
+
+    roomToolbar.children.pop();
+    assert.deepEqual(observe().nodes, []);
+    roomToolbar.append(wrap(inRoomMic, 1), new Button({id: "hangup-button"}));
+    assert.equal(observe().nodes, null);
 }
 
 provider("https://meet.google.com/abc-defg-hij", false);
