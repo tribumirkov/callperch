@@ -135,6 +135,7 @@ fn synthetic_dom_preserves_the_guest_policy_contract() {
             "locked off" => (Progress::Preparing, action(Action::SubmitEntry, 3)),
             "locked on" => (Progress::Preparing, Ok(Decision::Prejoin(None))),
             "lobby" => (Progress::EntrySubmitted, Ok(Decision::Lobby)),
+            "room" => (Progress::EntrySubmitted, Ok(Decision::Admitted)),
             _ => panic!("unknown light Teams fixture stage"),
         };
         assert_eq!(

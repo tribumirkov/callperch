@@ -181,10 +181,32 @@ function (path, index, action, name, expected) {
         return {evidence, root, elements};
     }
 
+    function lightRoomControls(toolbar) {
+        const ids = ["hangup-button", "video-button", "mic-button"];
+        const buttons = new Map();
+        let unique = true;
+        const complete = walk(toolbar, element => {
+            if (!ids.includes(element.id)) return wrapper(element);
+            if (!(element instanceof HTMLButtonElement) ||
+                ![null, "button"].includes(element.getAttribute("role")) ||
+                buttons.has(element.id)) {
+                unique = false;
+            } else {
+                buttons.set(element.id, element);
+            }
+            return false;
+        });
+        if (!complete || !unique) return null;
+        return buttons.size === ids.length && actionable(buttons.get(ids[0])) ?
+            ids.map(id => buttons.get(id)) : [];
+    }
+
     function collectLightTeams(evidence) {
         const roots = [];
         const dialogs = [];
         const lobbies = [];
+        const toolbars = [];
+        let mainCount = 0;
         if (!walk(document.body, element => {
             if (permissionDialog(element)) {
                 dialogs.push(element);
@@ -192,6 +214,15 @@ function (path, index, action, name, expected) {
             }
             if (teamsRegion(element, "calling-lobby-screen")) {
                 lobbies.push(element);
+                return false;
+            }
+            const role = element.getAttribute("role");
+            if (element.tagName === "MAIN" || role === "main") {
+                mainCount++;
+                return false;
+            }
+            if (element.tagName === "DIV" && role === "toolbar") {
+                toolbars.push(element);
                 return false;
             }
             if (!teamsRegion(element, "calling-prejoin-screen")) return wrapper(element);
@@ -208,7 +239,20 @@ function (path, index, action, name, expected) {
         }
         if (dialogs.length === 1) return collectPermission(evidence, dialogs[0]);
         const [root] = roots;
-        if (!root) return null;
+        if (!root) {
+            // The meeting controls sit outside the main region in Teams Light.
+            // The toolbar must contain all three native buttons. Never read
+            // the main region, which can contain participant or chat content.
+            const rooms = toolbars.map(lightRoomControls);
+            if (mainCount > 1 || rooms.includes(null)) return {evidence};
+            const matching = rooms.filter(controls => controls.length > 0);
+            if (matching.length > 1) return {evidence};
+            evidence.nodes = mainCount === 1 && matching.length === 1 ? [{
+                role: "status", label: "You've joined the meeting",
+                enabled: false, value: null, checked: null,
+            }] : [];
+            return {evidence};
+        }
 
         const controlScopes = new Map([
             ["prejoin-display-name-input", "form"],
@@ -299,10 +343,7 @@ function (path, index, action, name, expected) {
             document.visibilityState !== "visible") {
             return {evidence};
         }
-        if (lightTeams) {
-            const light = collectLightTeams(evidence);
-            if (light) return light;
-        }
+        if (lightTeams) return collectLightTeams(evidence);
 
         const roots = [];
         if (!walk(document.body, element => {
