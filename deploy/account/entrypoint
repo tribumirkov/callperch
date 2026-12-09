@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec /usr/local/libexec/callperch-account-session /usr/local/bin/callperch account-browser-sidecar

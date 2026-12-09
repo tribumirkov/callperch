@@ -5,7 +5,7 @@ const path = "https://meet.google.com/abc-defg-hij";
 const hook = fs.readFileSync(__dirname + "/audio.js", "utf8");
 const processor = fs.readFileSync(__dirname + "/audio-worklet.js", "utf8");
 
-function fixture(rate = 24000, pageUrl = path, moduleError) {
+function fixture(rate = 24000, pageUrl = path, moduleError, account = false) {
     class Events {
         listeners = new Map();
         addEventListener(name, fn) {
@@ -21,6 +21,7 @@ function fixture(rate = 24000, pageUrl = path, moduleError) {
     class Peer extends Events {
         receivers = [];
         getReceivers() { return this.receivers; }
+        async setRemoteDescription() {}
     }
 
     class Receiver {
@@ -115,16 +116,19 @@ function fixture(rate = 24000, pageUrl = path, moduleError) {
     }
 
     const window = new Events();
+    const cachedPeer = new Peer();
     const location = new URL(pageUrl);
     Object.assign(window, {
         top: window, navigation: new Events(), EventTarget: Events,
-        RTCPeerConnection: Peer, RTCTrackEvent: TrackEvent, RTCRtpReceiver: Receiver,
+        RTCPeerConnection: Peer, webkitRTCPeerConnection: Peer,
+        RTCTrackEvent: TrackEvent, RTCRtpReceiver: Receiver,
         AudioContext: Context, AudioWorkletNode: Worklet, Uint8Array,
         Blob: class { constructor([source]) { this.source = source; } },
         MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
     });
-    vm.runInNewContext(`${hook}(path, "fixture-key", processor)`, {
+    vm.runInNewContext(`${hook}(path, "fixture-key", processor, null, account)`, {
         window, location, path: pageUrl, processor,
+        account,
         URL: {
             createObjectURL(blob) { opened++; return blob.source; },
             revokeObjectURL() { revoked++; },
@@ -143,11 +147,12 @@ function fixture(rate = 24000, pageUrl = path, moduleError) {
         },
     });
     return {
-        window, sources, location,
+        window, sources, location, cachedPeer,
         control(...args) {
             active = args[0] === "start";
             try {
-                return window.__callperchAudio("fixture-key", ...args);
+                const control = account ? window.__callperchAccountAudio : window.__callperchAudio;
+                return control("fixture-key", ...args);
             } finally {
                 active = false;
             }
@@ -169,8 +174,8 @@ function fixture(rate = 24000, pageUrl = path, moduleError) {
             if (registered) peer.receivers.push(receiver);
             peer.emit("track", new TrackEvent(receiver, trusted));
         },
-        track(kind = "audio") {
-            return Object.assign(new Events(), {kind, readyState: "live", muted: false});
+        track(kind = "audio", id = "fixture-track") {
+            return Object.assign(new Events(), {kind, id, readyState: "live", muted: false});
         },
     };
 }
@@ -304,6 +309,40 @@ function fixture(rate = 24000, pageUrl = path, moduleError) {
         assert.equal(blocked.context.state, "closed");
         assert.deepEqual(blocked.blobs, [1, 1]);
     }
+
+    // Account probes use both the alias and the next negotiation on a peer
+    // obtained before the hook installed. Only proven receivers may attach.
+    for (const cached of [false, true]) {
+        const account = fixture(24000, path, undefined, true);
+        assert.equal(account.window.RTCPeerConnection, account.window.webkitRTCPeerConnection);
+        const receiver = cached ? account.cachedPeer : new account.window.webkitRTCPeerConnection();
+        await receiver.setRemoteDescription({});
+        const track = account.track();
+        account.receive(receiver, track);
+        account.receive(receiver, track);
+        assert.equal(await account.control("start", path, 1000), true);
+        assert.deepEqual([...account.sources], [track]);
+        account.render(0, [0, 0, 0, 0]);
+        const unavailable = await account.control("read");
+        assert.equal(unavailable.cursor, 4);
+        assert.equal(unavailable.frames.length, 0);
+        account.render(4, tone);
+        assert.equal((await account.control("read")).frames[0][1], "008000000040ff7f");
+        account.receive(receiver, account.track()); // same ID, different object
+        assert.equal(await account.control("read"), null);
+        assert.equal(account.sources.size, 0);
+    }
+
+    const accountTeams = "https://teams.live.com/v2/";
+    const signedInFallback = fixture(24000, accountTeams, "AbortError", true);
+    signedInFallback.receive(new signedInFallback.window.webkitRTCPeerConnection(), signedInFallback.track());
+    assert.equal(await signedInFallback.control("start", accountTeams, 1200), true);
+    signedInFallback.renderScript(1024, 0);
+    const pending = await signedInFallback.control("read");
+    assert.equal(pending.cursor, 256);
+    assert.equal(pending.frames.length, 0);
+    signedInFallback.renderScript(1280, 0.5);
+    assert.equal((await signedInFallback.control("read")).frames.length, 1);
     process.stdout.write(JSON.stringify({micOnly, overflow, muted, resumed}));
 })().catch(error => {
     process.stderr.write(String(error));

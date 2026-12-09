@@ -13,7 +13,7 @@ use std::{
 
 use callperch::{
     browser_process::ProcessConfig,
-    browser_sidecar::{SidecarLimits, serve_chromium},
+    browser_sidecar::{SidecarLimits, serve_account_chromium, serve_chromium},
     config::ConfigError,
 };
 use rustix::{
@@ -71,7 +71,7 @@ struct SocketEntry {
 }
 
 impl SocketEntry {
-    fn bind(path: &Path) -> io::Result<(UnixListener, Self)> {
+    fn bind(path: &Path, mode: u32) -> io::Result<(UnixListener, Self)> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let directory = File::from(open(
@@ -95,8 +95,16 @@ impl SocketEntry {
             path,
             identity: (metadata.dev(), metadata.ino()),
         };
-        fs::set_permissions(&entry.path, Permissions::from_mode(0o600))?;
+        entry.set_mode(mode)?;
         Ok((listener, entry))
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !metadata.file_type().is_socket() || (metadata.dev(), metadata.ino()) != self.identity {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::set_permissions(&self.path, Permissions::from_mode(mode))
     }
 }
 
@@ -111,14 +119,35 @@ impl Drop for SocketEntry {
     }
 }
 
-pub(crate) fn run() -> Result<(), String> {
-    let settings = Settings::read(|name| env::var_os(name)).map_err(|error| error.to_string())?;
+pub(crate) fn run(account: bool) -> Result<(), String> {
+    let get = |name: &str| match (account, name) {
+        (true, "CALLPERCH_CHROMIUM_EXECUTABLE") => Some("/usr/bin/google-chrome-stable".into()),
+        (true, "CALLPERCH_BROWSER_PROFILE_ROOT") => Some("/run/callperch-profile".into()),
+        _ => env::var_os(name),
+    };
+    let settings = Settings::read(get).map_err(|error| error.to_string())?;
     super::run(async move {
         let shutdown = Shutdown::install()?;
-        let (listener, _entry) =
-            SocketEntry::bind(&settings.socket).map_err(|_| "browser socket setup failed")?;
-        serve_chromium(listener, settings.limits, settings.process, shutdown.wait())
-            .await
+        let mode = if account { 0o000 } else { 0o600 };
+        let (listener, entry) =
+            SocketEntry::bind(&settings.socket, mode).map_err(|_| "browser socket setup failed")?;
+        let result = if account {
+            let mut published = Ok(());
+            // The account driver only polls shutdown from the control loop,
+            // after Chrome has started and passed its sandbox and setup checks.
+            let wait = async {
+                published = entry.set_mode(0o600);
+                if published.is_ok() {
+                    shutdown.wait().await;
+                }
+            };
+            serve_account_chromium(listener, settings.limits, wait)
+                .await
+                .and(published)
+        } else {
+            serve_chromium(listener, settings.limits, settings.process, shutdown.wait()).await
+        };
+        result
             .map_err(|_| "browser sidecar setup or supervision failed; retire the namespace".into())
     })
 }
@@ -152,30 +181,33 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sock");
         fs::set_permissions(directory.path(), Permissions::from_mode(0o755)).unwrap();
-        assert!(SocketEntry::bind(&path).is_err());
+        assert!(SocketEntry::bind(&path, 0o600).is_err());
         fs::set_permissions(directory.path(), Permissions::from_mode(0o700)).unwrap();
 
         fs::write(&path, "fixture").unwrap();
-        assert!(SocketEntry::bind(&path).is_err());
+        assert!(SocketEntry::bind(&path, 0o600).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"fixture");
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("missing", &path).unwrap();
-        assert!(SocketEntry::bind(&path).is_err());
+        assert!(SocketEntry::bind(&path, 0o600).is_err());
         fs::remove_file(&path).unwrap();
 
-        let (listener, entry) = SocketEntry::bind(&path).unwrap();
+        let (listener, entry) = SocketEntry::bind(&path, 0o600).unwrap();
         assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
-        assert!(SocketEntry::bind(&path).is_err());
+        assert!(SocketEntry::bind(&path, 0o600).is_err());
         UnixStream::connect(&path).await.unwrap();
         fs::remove_file(&path).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
         drop(entry);
         assert!(path.exists());
         drop(replacement);
-        assert!(SocketEntry::bind(&path).is_err());
+        assert!(SocketEntry::bind(&path, 0o600).is_err());
         fs::remove_file(&path).unwrap();
 
-        let (_listener, entry) = SocketEntry::bind(&path).unwrap();
+        let (_listener, entry) = SocketEntry::bind(&path, 0o000).unwrap();
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o000);
+        entry.set_mode(0o600).unwrap();
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
         drop(entry);
         assert!(!path.exists());
         drop(listener);

@@ -1,10 +1,11 @@
 class CallperchPcm extends AudioWorkletProcessor {
-    constructor({processorOptions: {limit}}) {
+    constructor({processorOptions: {limit, waitForSignal}}) {
         super();
         this.limit = limit;
         this.origin = null;
         this.cursor = 0;
         this.frames = [];
+        this.heardSignal = !waitForSignal;
         this.port.onmessage = () => {
             const frames = this.frames;
             this.frames = [];
@@ -29,11 +30,17 @@ class CallperchPcm extends AudioWorkletProcessor {
         }
         const buffer = new ArrayBuffer(count * 2);
         const pcm = new DataView(buffer);
+        let signal = false;
         for (let i = 0; i < count; ++i) {
             if (!Number.isFinite(channel[i])) return true;
             const sample = Math.max(-1, Math.min(1, channel[i]));
-            pcm.setInt16(i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+            const quantized = Math.round(sample * (sample < 0 ? 32768 : 32767));
+            // Opus can produce one-count PCM residue for a silent sender.
+            signal ||= Math.abs(quantized) > 2;
+            pcm.setInt16(i * 2, quantized, true);
         }
+        this.heardSignal ||= signal;
+        if (!this.heardSignal) return true;
         this.frames.push([start, buffer]);
         return true;
     }

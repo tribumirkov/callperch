@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+umask 077
+
+setup=/run/callperch-setup
+socket="$setup/viewer.sock"
+lock="$setup/viewer.lock"
+control=/run/callperch-control/control.sock
+test ! -L "$setup"
+test -d "$setup"
+test "$(stat -c '%a:%u:%g' "$setup")" = 700:10001:10001
+test ! -L "$control"
+test -S "$control"
+test "$(stat -c '%a:%u:%g' "$control")" = 600:10001:10001
+test ! -e "$setup/keyring-unlock"
+test ! -L "$setup/keyring-unlock"
+if ! mkdir "$lock"; then
+    echo 'A Callperch setup viewer is already open' >&2
+    exit 1
+fi
+vnc_pid=
+ws_pid=
+password_file=
+socket_entry=
+lock_entry=$(stat -c '%d:%i' "$lock")
+cleanup() {
+    for pid in "$ws_pid" "$vnc_pid"; do
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    if [ -n "$socket_entry" ] && [ ! -L "$socket" ] && [ -S "$socket" ] &&
+       [ "$(stat -c '%d:%i' "$socket" 2>/dev/null)" = "$socket_entry" ]; then
+        unlink "$socket" || true
+    fi
+    if [ -n "$password_file" ]; then unlink "$password_file" || true; fi
+    if [ ! -L "$lock" ] && [ "$(stat -c '%d:%i' "$lock" 2>/dev/null)" = "$lock_entry" ]; then
+        rmdir "$lock"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+test ! -e "$socket"
+test ! -L "$socket"
+export DISPLAY=:17 XAUTHORITY=/tmp/callperch-account/Xauthority
+password_file=$(mktemp /tmp/callperch-account/viewer.XXXXXX)
+password=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+x11vnc -storepasswd "$password" "$password_file" >/dev/null
+timeout --signal=TERM --kill-after=2 900 x11vnc \
+    -display "$DISPLAY" -auth "$XAUTHORITY" -rfbport 5900 -localhost \
+    -noipv6 -rfbauth "$password_file" -forever -shared -quiet >&2 &
+vnc_pid=$!
+timeout --signal=TERM --kill-after=2 900 websockify --web /usr/share/novnc --unix-listen="$socket" \
+    127.0.0.1:5900 >&2 &
+ws_pid=$!
+attempt=0
+until [ -S "$socket" ]; do
+    kill -0 "$vnc_pid" "$ws_pid"
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 40 ]; then exit 1; fi
+    sleep .25
+done
+test ! -L "$socket"
+socket_info=$(stat -c '%a:%u:%g:%d:%i' "$socket")
+case "$socket_info" in
+    600:10001:10001:*) socket_entry=${socket_info#600:10001:10001:} ;;
+    *) exit 1 ;;
+esac
+kill -0 "$vnc_pid" "$ws_pid"
+printf '%s\n' "$password"
+wait "$ws_pid"

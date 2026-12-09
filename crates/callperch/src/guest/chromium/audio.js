@@ -1,7 +1,9 @@
-(function (path, key, workletSource, teamsPasscode) {
+(function (path, key, workletSource, teamsPasscode, account) {
     "use strict";
     if (window !== window.top) return;
-    if (location.href.split("?", 1)[0] !== path) {
+    const inRoom = () => location.origin + location.pathname === path;
+    if (account && !inRoom()) return;
+    if (!account && location.href.split("?", 1)[0] !== path) {
         const url = new URL(location.href);
         if (typeof teamsPasscode !== "string" ||
             url.origin !== "https://teams.microsoft.com" ||
@@ -15,12 +17,8 @@
         MediaStream, EventTarget, Blob, Uint8Array,
     } = window;
     if (!RTCPeerConnection || !RTCTrackEvent || !RTCRtpReceiver || !AudioContext ||
-        !AudioWorkletNode || !window.navigation) {
-        Object.defineProperty(window, "__callperchAudio", {value: () => null});
-        return;
-    }
+        !AudioWorkletNode || !window.navigation) return;
 
-    const getReceivers = RTCPeerConnection.prototype.getReceivers;
     const eventReceiver = Object.getOwnPropertyDescriptor(RTCTrackEvent.prototype, "receiver").get;
     const receiverTrack = Object.getOwnPropertyDescriptor(RTCRtpReceiver.prototype, "track").get;
     const listen = Function.call.bind(EventTarget.prototype.addEventListener);
@@ -40,16 +38,8 @@
     let attached = 0;
     let admittedUrl;
 
-    // Only the CDP controller knows the per-session capability. The page can
-    // see this entry point because the receiver constructor lives in its realm.
-    Object.defineProperty(window, "__callperchAudio", {
-        value: (capability, action, url, limit) => {
-            if (capability !== key) return null;
-            if (action === "start") return start(url, limit);
-            if (action === "read") return read();
-            return null;
-        },
-    });
+    const controlName = account ? "__callperchAccountAudio" : "__callperchAudio";
+    if (Object.hasOwn(window, controlName)) return;
 
     function detach(entry) {
         if (entry.source) {
@@ -100,13 +90,15 @@
         element.play().catch(stop);
     }
 
-    function observe(peer, event) {
+    function observe(peer, getReceivers, event) {
         if (state === "stopped" || event.isTrusted !== true || !(event instanceof RTCTrackEvent)) return;
+        if (account && !inRoom()) return stop();
         const receiver = eventReceiver.call(event);
         if (!getReceivers.call(peer).includes(receiver)) return;
         const track = receiverTrack.call(receiver);
         if (track.kind !== "audio" || track.readyState !== "live" || tracks.has(track)) return;
-        if (tracks.size === 32) return stop();
+        if (tracks.size === 32 ||
+            (account && Array.from(tracks.keys()).some(observed => observed.id === track.id))) return stop();
         const entry = {
             peer,
             update() {
@@ -124,39 +116,72 @@
         entry.update();
     }
 
-    window.RTCPeerConnection = new Proxy(RTCPeerConnection, {
-        construct(target, args, newTarget) {
-            const peer = Reflect.construct(target, args, newTarget);
-            if (state === "stopped") return peer;
-            if (peers.size === 32) {
-                stop();
-                return peer;
-            }
-            const entry = {
-                receive: event => observe(peer, event),
-                update() {
-                    if (peer.connectionState !== "closed" && peer.connectionState !== "failed") return;
-                    unlisten(peer, "track", entry.receive);
-                    unlisten(peer, "connectionstatechange", entry.update);
-                    peers.delete(peer);
-                    for (const [track, observed] of tracks) {
-                        if (observed.peer === peer) forget(track, observed);
-                    }
+    function watch(peer, getReceivers) {
+        if (state === "stopped" || peers.has(peer)) return;
+        if (peers.size === 32) return stop();
+        const entry = {
+            receive: event => observe(peer, getReceivers, event),
+            update() {
+                if (peer.connectionState !== "closed" && peer.connectionState !== "failed") return;
+                unlisten(peer, "track", entry.receive);
+                unlisten(peer, "connectionstatechange", entry.update);
+                peers.delete(peer);
+                for (const [track, observed] of tracks) {
+                    if (observed.peer === peer) forget(track, observed);
+                }
+            },
+        };
+        peers.set(peer, entry);
+        listen(peer, "track", entry.receive);
+        listen(peer, "connectionstatechange", entry.update);
+    }
+
+    const constructors = new Map();
+    const prototypes = new Set();
+    const inPrototypeChain = Function.call.bind(Object.prototype.isPrototypeOf);
+    for (const name of account ? ["RTCPeerConnection", "webkitRTCPeerConnection"] : ["RTCPeerConnection"]) {
+        const constructor = window[name];
+        if (typeof constructor !== "function") continue;
+        const prototype = constructor.prototype;
+        const getReceivers = prototype.getReceivers;
+        if (!constructors.has(constructor)) {
+            constructors.set(constructor, new Proxy(constructor, {
+                construct(target, args, newTarget) {
+                    const peer = Reflect.construct(target, args, newTarget);
+                    watch(peer, getReceivers);
+                    return peer;
                 },
-            };
-            peers.set(peer, entry);
-            listen(peer, "track", entry.receive);
-            listen(peer, "connectionstatechange", entry.update);
-            return peer;
-        },
-    });
+            }));
+        }
+        window[name] = constructors.get(constructor);
+        if (account && !prototypes.has(prototype)) {
+            // A prepared tab may already hold a native constructor or a peer.
+            // Observe its next negotiation before Chrome dispatches track events.
+            const descriptor = Object.getOwnPropertyDescriptor(prototype, "setRemoteDescription");
+            if (typeof descriptor?.value === "function") {
+                Object.defineProperty(prototype, "setRemoteDescription", {
+                    ...descriptor,
+                    value: new Proxy(descriptor.value, {
+                        apply(target, peer, args) {
+                            const result = Reflect.apply(target, peer, args);
+                            if (inPrototypeChain(prototype, peer)) watch(peer, getReceivers);
+                            return result;
+                        },
+                    }),
+                });
+            }
+            prototypes.add(prototype);
+        }
+    }
 
     listen(window, "pagehide", stop);
     listen(window.navigation, "navigate", () => { if (state !== "idle") stop(); });
-    listen(window.navigation, "currententrychange", () => { if (state !== "idle") stop(); });
+    listen(window.navigation, "currententrychange", () => {
+        if (state !== "idle" || (account && !inRoom())) stop();
+    });
 
     async function start(url, limit) {
-        if (state !== "idle" || location.href !== url ||
+        if (state !== "idle" || location.href !== url || (account && !inRoom()) ||
             !Number.isSafeInteger(limit) || limit <= 0) return false;
         state = "starting";
         admittedUrl = url;
@@ -172,7 +197,9 @@
                 const loading = context.audioWorklet.addModule(module).then(() => true, error => {
                     // Teams' document policy rejects the blob module. Retain its
                     // policy and use the built-in processor in that guest tab.
-                    if (location.origin !== "https://teams.microsoft.com" || error.name !== "AbortError") {
+                    const teamsOrigin = location.origin === "https://teams.microsoft.com" ||
+                        (account && location.origin === "https://teams.live.com");
+                    if (!teamsOrigin || error.name !== "AbortError") {
                         throw error;
                     }
                     return false;
@@ -190,7 +217,7 @@
                     channelCount: 1,
                     channelCountMode: "explicit",
                     channelInterpretation: "speakers",
-                    processorOptions: {limit},
+                    processorOptions: {limit, waitForSignal: account},
                 });
                 listen(worklet, "processorerror", stop);
                 worklet.port.onmessage = event => pending?.(event.data);
@@ -244,6 +271,7 @@
         let eligibleAt;
         let cursor = 0;
         let frames = [];
+        let heardSignal = !account;
         const process = event => {
             if (!event.isTrusted || state !== "running") return;
             const time = event.playbackTime;
@@ -260,11 +288,17 @@
             const channel = event.inputBuffer.getChannelData(0);
             const buffer = new ArrayBuffer(count * 2);
             const pcm = new DataView(buffer);
+            let signal = false;
             for (let i = 0; i < count; ++i) {
                 if (!Number.isFinite(channel[i])) return;
                 const sample = Math.max(-1, Math.min(1, channel[i]));
-                pcm.setInt16(i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+                const quantized = Math.round(sample * (sample < 0 ? 32768 : 32767));
+                // Opus can produce one-count PCM residue for a silent sender.
+                signal ||= Math.abs(quantized) > 2;
+                pcm.setInt16(i * 2, quantized, true);
             }
+            heardSignal ||= signal;
+            if (!heardSignal) return;
             frames.push([start, buffer]);
         };
         listen(sink, "audioprocess", process);
@@ -273,7 +307,10 @@
                 // Skip buffered input from before the first source connected.
                 eligibleAt = context.currentTime + size * 3 / rate;
             },
-            stop() { unlisten(sink, "audioprocess", process); },
+            stop() {
+                unlisten(sink, "audioprocess", process);
+                frames = [];
+            },
             read() {
                 const batch = {cursor, frames};
                 frames = [];
@@ -282,4 +319,13 @@
         };
     }
 
+    // Only the CDP controller knows the capability. Expose the handle after
+    // successful hook registration in the receiver constructor's own realm.
+    const control = (capability, action, url, limit) => {
+        if (capability !== key) return null;
+        if (action === "start") return start(url, limit);
+        if (action === "read") return read();
+        return null;
+    };
+    Object.defineProperty(window, controlName, {value: control});
 })

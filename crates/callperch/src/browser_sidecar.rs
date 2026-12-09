@@ -21,7 +21,17 @@ use crate::{
     runner::{LaunchStatus, ReapStatus, RunKey},
 };
 
+#[cfg(target_os = "linux")]
+mod account_audio;
+#[cfg(target_os = "linux")]
+mod account_driver;
+#[cfg(target_os = "linux")]
+mod account_page;
+#[cfg(target_os = "linux")]
+mod account_runtime;
 mod capture;
+#[cfg(target_os = "linux")]
+pub use account_driver::serve_account_chromium;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

@@ -14,6 +14,7 @@ Use --help after either role to show this usage. See README.md for configuration
 enum Role {
     Serve,
     BrowserSidecar,
+    AccountBrowserSidecar,
     Help,
 }
 
@@ -23,6 +24,7 @@ fn role(mut args: impl Iterator<Item = OsString>) -> Result<Role, &'static str> 
         _ if first.is_none() => return Ok(Role::Serve),
         Some("serve") => Role::Serve,
         Some("browser-sidecar") => Role::BrowserSidecar,
+        Some("account-browser-sidecar") => Role::AccountBrowserSidecar,
         Some("-h" | "--help") => Role::Help,
         _ => return Err("invalid command; see --help"),
     };
@@ -67,9 +69,13 @@ fn run(selected: Role) -> Result<(), String> {
         #[cfg(not(unix))]
         Role::Serve => Err("serve requires Unix".into()),
         #[cfg(target_os = "linux")]
-        Role::BrowserSidecar => executable::sidecar::run(),
+        Role::BrowserSidecar => executable::sidecar::run(false),
+        #[cfg(target_os = "linux")]
+        Role::AccountBrowserSidecar => executable::sidecar::run(true),
         #[cfg(not(target_os = "linux"))]
-        Role::BrowserSidecar => Err("browser-sidecar requires Linux".into()),
+        Role::BrowserSidecar | Role::AccountBrowserSidecar => {
+            Err("browser-sidecar requires Linux".into())
+        }
         Role::Help => unreachable!("help is handled before running a role"),
     }
 }

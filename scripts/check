@@ -5,6 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 python3 -B deploy/test_launcher.py
 python3 -B deploy/images/test_advisories.py
+node --test crates/callperch/src/browser_sidecar/account-observe.test.cjs
 
 # Include all features and leave the platform unfiltered to cover every target.
 cargo metadata --locked --format-version 1 --all-features | python3 -c '
