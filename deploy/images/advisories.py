@@ -27,7 +27,7 @@ def fresh(value, source, max_age):
     print(f"{source} timestamp {timestamp}")
 
 
-def trivy(folder, image_id):
+def trivy(folder, image_id, family="debian", version=r"13(?:\.\d+)?"):
     report = load(folder / "trivy.json")
     fresh(load(folder / "trivy-db.json")["UpdatedAt"], "Trivy DB", timedelta(days=2))
     metadata = report["Metadata"]
@@ -38,21 +38,21 @@ def trivy(folder, image_id):
     require(metadata["DiffIDs"] == load(folder / "image.json")[0]["RootFS"]["Layers"],
             "Trivy scanned different image layers")
     require(
-        distro["Family"] == "debian"
-        and re.fullmatch(r"13(?:\.\d+)?", distro["Name"])
+        distro["Family"] == family
+        and re.fullmatch(version, distro["Name"])
         and not distro.get("EOSL"),
         f"Unsupported OS or advisory coverage: {distro}",
     )
     os_result, = [
         result for result in report["Results"]
-        if result["Class"] == "os-pkgs" and result["Type"] == "debian"
+        if result["Class"] == "os-pkgs" and result["Type"] == family
     ]
     packages = {package["Name"]: package for package in os_result["Packages"]}
-    require({"libc6", "libgcc-s1"} <= packages.keys(), "Incomplete Debian package inventory")
+    require({"libc6", "libgcc-s1"} <= packages.keys(), "Incomplete OS package inventory")
     require(all(package.get("Repository", {}).get("Class") == "official"
                 for package in os_result["Packages"]),
-            "Package inventory includes a source outside Debian advisory coverage")
-    print(f"Trivy inventoried {len(os_result['Packages'])} Debian package entries")
+            "Package inventory includes a source outside the distro advisory coverage")
+    print(f"Trivy inventoried {len(os_result['Packages'])} {family} package entries")
     blocked = False
     for result in report["Results"]:
         for finding in result.get("Vulnerabilities") or ():
@@ -98,9 +98,38 @@ def sqlite(folder):
     return blocked
 
 
+def chrome(folder, packages):
+    installed = packages["google-chrome-stable"]
+    require(installed["Arch"] == "amd64", "Chrome package must be linux/amd64")
+    require(load(folder / "identity.json")["platform"] == "linux/amd64",
+            "Account browser image must be linux/amd64")
+
+    def parse(value):
+        require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", value), "invalid Chrome version")
+        return tuple(map(int, value.split(".")))
+
+    releases = load(folder / "chrome-stable.json")["releases"]
+    prefix = "chrome/platforms/linux/channels/stable/versions/"
+    require(releases and all(row["name"].startswith(prefix)
+                              and "endTime" not in row.get("serving", {}) for row in releases),
+            "Chrome stable release response invalid")
+    latest = max(parse(row["version"]) for row in releases)
+    require(parse(installed["Version"]) == latest,
+            f"Chrome {installed['Version']} does not match the current Linux stable release")
+    print(f"Google Chrome {installed['Version']} matches the current Linux stable release")
+
+
 def main():
-    image_id, directory = sys.argv[1:]
+    image_id, directory, *mode = sys.argv[1:]
     folder = Path(directory)
+    if mode == ["account-browser"]:
+        packages, blocked = trivy(folder, image_id, "ubuntu", r"26\.04")
+        chrome(folder, packages)
+        blocked |= sqlite(folder)
+        require(not blocked, f"Security gate blocked account browser {image_id}")
+        print(f"Security gate passed account browser {image_id}")
+        return
+    require(not mode or mode == ["service"], "invalid image verification mode")
     packages, blocked = trivy(folder, image_id)
     require("sqlite3" not in packages, "SQLite CLI requires a separate applicability review")
     require(not any(name.startswith("chromium") for name in packages),

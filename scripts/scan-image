@@ -2,8 +2,13 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mode=service
+if [[ ${1:-} == --account-browser ]]; then
+    mode=account-browser
+    shift
+fi
 if [[ $# != 2 || ! $1 =~ ^([a-z0-9][a-z0-9._:/-]*(:[A-Za-z0-9_.-]+)?@)?sha256:[a-f0-9]{64}$ ]]; then
-    echo "Usage: $0 IMAGE_ID_OR_LOCAL_PLATFORM_DIGEST NEW_EVIDENCE_DIRECTORY" >&2
+    echo "Usage: $0 [--account-browser] IMAGE_ID_OR_LOCAL_PLATFORM_DIGEST NEW_EVIDENCE_DIRECTORY" >&2
     exit 2
 fi
 reference=$1
@@ -23,7 +28,7 @@ trap cleanup EXIT
 image=$(docker image inspect --format '{{.Id}}' "$reference")
 docker image inspect "$reference" > "$evidence/image.json"
 printf '%s\n' "$reference" > "$evidence/requested-reference"
-printf 'Service %s\n' "$image"
+printf '%s %s\n' "$mode" "$image"
 container=$(docker create --pull=never --network none "$image")
 docker cp "$container:/usr/local/bin/callperch" "$evidence/callperch.bin"
 docker cp "$container:/usr/share/callperch/sqlite-version" "$evidence/sqlite-version"
@@ -68,4 +73,10 @@ fetch -G "$nvd" --data-urlencode isVulnerable --data-urlencode cveId=CVE-2026-11
     --data-urlencode "cpeName=cpe:2.3:a:sqlite:sqlite:3.53.4:*:*:*:*:*:*:*" \
     > "$evidence/sqlite-control.json"
 
-python3 -u "$root/deploy/images/advisories.py" "$image" "$evidence" 2>&1 | tee "$evidence/gate.log"
+if [[ $mode == account-browser ]]; then
+    fetch -G 'https://versionhistory.googleapis.com/v1/chrome/platforms/linux/channels/stable/versions/all/releases' \
+        --data-urlencode 'filter=endtime=none' --data-urlencode 'order_by=version desc' \
+        --data-urlencode 'page_size=5' > "$evidence/chrome-stable.json"
+fi
+
+python3 -u "$root/deploy/images/advisories.py" "$image" "$evidence" "$mode" 2>&1 | tee "$evidence/gate.log"
