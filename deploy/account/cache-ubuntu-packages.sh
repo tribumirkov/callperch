@@ -15,8 +15,10 @@ printf '%s\n' "$requests" | while read -r quoted_uri archive _; do
     uri=${quoted_uri#\'}
     uri=${uri%\'}
     pool_path=pool/${uri#*/pool/}
+    # APT escapes "+" in request URIs and leaves it literal in Filename.
+    snapshot_filename=$(printf '%s\n' "$pool_path" | sed 's/%2[bB]/+/g')
     package=${archive%%_*}
-    hash=$(apt-cache show "$package" | awk -v path="$pool_path" '
+    hash=$(apt-cache show "$package" | awk -v path="$snapshot_filename" '
         BEGIN { RS=""; FS="\n" }
         {
             file = ""; checksum = ""
@@ -34,7 +36,7 @@ printf '%s\n' "$requests" | while read -r quoted_uri archive _; do
 
     target=/var/cache/apt/archives/$archive
     if test -f "$target"; then continue; fi
-    partial="$target.callperch-partial"
+    partial="/var/cache/apt/archives/partial/$archive.callperch-partial"
     if /usr/lib/apt/apt-helper -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt \
            -o Acquire::https::Timeout=15 -o Acquire::Retries=0 \
            download-file "https://archive.ubuntu.com/ubuntu/$pool_path" "$partial" "SHA256:$hash" &&
