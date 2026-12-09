@@ -32,6 +32,8 @@ printf '%s %s\n' "$mode" "$image"
 container=$(docker create --pull=never --network none "$image")
 docker cp "$container:/usr/local/bin/callperch" "$evidence/callperch.bin"
 docker cp "$container:/usr/share/callperch/sqlite-version" "$evidence/sqlite-version"
+docker rm -v "$container" >/dev/null
+container=
 python3 - "$evidence" <<'PY'
 import hashlib
 from pathlib import Path

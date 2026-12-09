@@ -43,6 +43,37 @@ jobs:
           SERVICE_IMAGE: ${{ steps.service.outputs.image }}
         run: ./scripts/smoke-service-image "$SERVICE_IMAGE"
 
+      - name: Build the native Linux account browser image
+        id: account_browser
+        if: steps.service.outcome == 'success' && !cancelled()
+        shell: bash
+        run: |
+          ./scripts/build-account-images | tee "$RUNNER_TEMP/account-image-build.log"
+          image=$(sed -n 's/^Account browser image //p' "$RUNNER_TEMP/account-image-build.log")
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}} {{.Config.User}}' "$image")" \
+            = "$image linux amd64 10001:10001"
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Scan the exact account browser image with fresh advisories
+        env:
+          ACCOUNT_BROWSER_IMAGE: ${{ steps.account_browser.outputs.image }}
+        if: steps.account_browser.outcome == 'success' && !cancelled()
+        run: ./scripts/scan-image --account-browser "$ACCOUNT_BROWSER_IMAGE" "$RUNNER_TEMP/account-browser-evidence"
+      - name: Fetch the pinned browser seccomp profile
+        id: browser_seccomp
+        if: steps.account_browser.outcome == 'success' && !cancelled()
+        run: TMPDIR="$RUNNER_TEMP" ./scripts/fetch-browser-seccomp "$RUNNER_TEMP/browser-seccomp.json"
+      - name: Smoke-test account browser startup and retained profile offline
+        if: steps.browser_seccomp.outcome == 'success' && !cancelled()
+        env:
+          ACCOUNT_BROWSER_IMAGE: ${{ steps.account_browser.outputs.image }}
+        run: ./scripts/smoke-account-browser "$ACCOUNT_BROWSER_IMAGE" "$RUNNER_TEMP/browser-seccomp.json"
+      - name: Verify tab-isolated remote PCM on packaged Chrome
+        if: steps.browser_seccomp.outcome == 'success' && !cancelled()
+        env:
+          ACCOUNT_BROWSER_IMAGE: ${{ steps.account_browser.outputs.image }}
+        run: ./scripts/test-account-browser-audio "$ACCOUNT_BROWSER_IMAGE" "$RUNNER_TEMP/browser-seccomp.json"
+
   rustsec:
     name: RustSec audit
     runs-on: ubuntu-24.04

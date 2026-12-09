@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $1 =~ ^sha256:[a-f0-9]{64}$ || ! -f $2 ]]; then
+    echo "Usage: $0 LOCAL_AMD64_ACCOUNT_BROWSER_IMAGE_ID SECCOMP_PROFILE_PATH" >&2
+    exit 2
+fi
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo 'The account browser audio fixture requires native AMD64 Linux' >&2
+    exit 2
+fi
+image=$1
+seccomp=$(realpath "$2")
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+test "$(docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}} {{.Config.User}}' "$image")" \
+    = "$image linux amd64 10001:10001"
+
+fixture=$(cargo test --locked -p callperch --lib --no-run --message-format json | python3 -c '
+import json
+import sys
+
+executable, = (
+    artifact["executable"] for line in sys.stdin
+    if (artifact := json.loads(line)).get("reason") == "compiler-artifact"
+    and artifact.get("executable") and artifact["target"]["name"] == "callperch"
+    and artifact["target"]["kind"] == ["lib"] and artifact["profile"]["test"]
+)
+print(executable)
+')
+test -x "$fixture"
+fixture_test=browser_sidecar::account_audio::tests::isolates_remote_pcm
+
+# Chrome needs a default route to gather host ICE candidates in this fixture.
+# Use a disposable bridge without masquerading. CDP serves the pages directly.
+network=$(docker network create --driver bridge \
+    --opt com.docker.network.bridge.enable_ip_masquerade=false \
+    "callperch-audio-$(openssl rand -hex 8)")
+trap 'docker network rm "$network" >/dev/null' EXIT
+
+docker run --rm --init -i --pull=never --network="$network" --dns=127.0.0.1 \
+    --user 10001:10001 --cap-drop=ALL --read-only \
+    --security-opt=no-new-privileges --security-opt="seccomp=$seccomp" \
+    --memory=2g --pids-limit=512 --shm-size=128m \
+    --tmpfs=/tmp:rw,nosuid,nodev,noexec,size=192m,mode=1777 \
+    --tmpfs=/run/callperch-profile/desktop:rw,nosuid,nodev,noexec,size=32m,uid=10001,gid=10001,mode=0700 \
+    --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
+    --entrypoint /bin/sh "$image" -es -- "$fixture_test" <<'SH' | awk '
+        /^test result: ok[.] 1 passed; 0 failed; 0 ignored;/ { ran = 1 }
+        { print }
+        END {
+            if (!ran) {
+                print "Expected one executed account browser audio fixture" > "/dev/stderr"
+                exit 1
+            }
+        }
+    '
+    umask 077
+    export XDG_RUNTIME_DIR=/tmp/callperch-account
+    export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
+    export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+    export CALLPERCH_TEST_CHROME=/usr/bin/google-chrome-stable
+    mkdir -p "$PULSE_RUNTIME_PATH"
+
+    pulseaudio -n -F /usr/local/share/callperch/account-pulse.conf \
+        --daemonize=no --exit-idle-time=-1 &
+    pulse_pid=$!
+    trap 'kill "$pulse_pid" 2>/dev/null || true' EXIT
+
+    remaining=40
+    until [ "$(pactl get-default-sink 2>/dev/null)" = callperch ]; do
+        remaining=$((remaining - 1))
+        if [ "$remaining" -eq 0 ] || ! kill -0 "$pulse_pid" 2>/dev/null; then
+            echo 'Account browser fixture audio sink did not initialize' >&2
+            exit 1
+        fi
+        sleep .25
+    done
+
+    "$CALLPERCH_TEST_CHROME" --version
+    timeout --kill-after=5s 75s xvfb-run -a /fixture --exact "$1" --ignored --nocapture
+SH
