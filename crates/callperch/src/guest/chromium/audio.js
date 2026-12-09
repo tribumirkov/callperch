@@ -35,6 +35,9 @@
     let context;
     let worklet;
     let pending;
+    let sink;
+    let scriptCapture;
+    let attached = 0;
     let admittedUrl;
 
     // Only the CDP controller knows the per-session capability. The page can
@@ -49,7 +52,10 @@
     });
 
     function detach(entry) {
-        entry.source?.disconnect();
+        if (entry.source) {
+            entry.source.disconnect();
+            attached--;
+        }
         if (entry.element) {
             entry.element.pause();
             entry.element.srcObject = null;
@@ -75,12 +81,13 @@
         }
         peers.clear();
         worklet?.port.close();
-        worklet?.disconnect();
+        if (scriptCapture) scriptCapture.stop();
+        sink?.disconnect();
         if (context && context.state !== "closed") context.close().catch(() => {});
     }
 
     function attach(track, entry) {
-        if (!worklet || state !== "running" || entry.source || track.muted ||
+        if (!sink || state !== "running" || entry.source || track.muted ||
             track.readyState !== "live") return;
         const stream = new MediaStream([track]);
         const element = createElement("audio");
@@ -88,7 +95,8 @@
         element.muted = true;
         element.srcObject = stream;
         entry.source = context.createMediaStreamSource(stream);
-        entry.source.connect(worklet);
+        entry.source.connect(sink);
+        if (attached++ === 0) scriptCapture?.connected();
         element.play().catch(stop);
     }
 
@@ -155,11 +163,21 @@
         try {
             context = new AudioContext({sampleRate: 24000});
             if (context.sampleRate !== 24000 || !context.audioWorklet) throw new Error();
+            let workletLoaded;
             const module = createURL(new Blob([workletSource], {type: "text/javascript"}));
             try {
                 // Invoke resume within the CDP action's activation, before
                 // yielding for the asynchronous worklet load.
-                await Promise.all([context.audioWorklet.addModule(module), context.resume()]);
+                const running = context.resume();
+                const loading = context.audioWorklet.addModule(module).then(() => true, error => {
+                    // Teams' document policy rejects the blob module. Retain its
+                    // policy and use the built-in processor in that guest tab.
+                    if (location.origin !== "https://teams.microsoft.com" || error.name !== "AbortError") {
+                        throw error;
+                    }
+                    return false;
+                });
+                [, workletLoaded] = await Promise.all([running, loading]);
             } finally {
                 revokeURL(module);
             }
@@ -167,15 +185,21 @@
                 throw new Error();
             }
             listen(context, "statechange", () => { if (context.state !== "running") stop(); });
-            worklet = new AudioWorkletNode(context, "callperch-pcm", {
-                channelCount: 1,
-                channelCountMode: "explicit",
-                channelInterpretation: "speakers",
-                processorOptions: {limit},
-            });
-            listen(worklet, "processorerror", stop);
-            worklet.connect(context.destination);
-            worklet.port.onmessage = event => pending?.(event.data);
+            if (workletLoaded) {
+                worklet = new AudioWorkletNode(context, "callperch-pcm", {
+                    channelCount: 1,
+                    channelCountMode: "explicit",
+                    channelInterpretation: "speakers",
+                    processorOptions: {limit},
+                });
+                listen(worklet, "processorerror", stop);
+                worklet.port.onmessage = event => pending?.(event.data);
+                sink = worklet;
+            } else {
+                sink = context.createScriptProcessor(256, 1, 1);
+                scriptCapture = captureWithScriptProcessor(limit);
+            }
+            sink.connect(context.destination);
             state = "running";
             for (const [track, entry] of tracks) attach(track, entry);
             return true;
@@ -191,12 +215,7 @@
             stop();
             return null;
         }
-        if (pending) return null;
-        const batch = await new Promise(resolve => {
-            pending = resolve;
-            worklet.port.postMessage(null);
-        });
-        pending = null;
+        const batch = scriptCapture ? scriptCapture.read() : await readWorklet();
         if (!batch || state !== "running" || context.state !== "running" ||
             location.href !== admittedUrl) return null;
         return {
@@ -207,4 +226,60 @@
             ]),
         };
     }
+
+    async function readWorklet() {
+        if (pending) return null;
+        const batch = await new Promise(resolve => {
+            pending = resolve;
+            worklet.port.postMessage(null);
+        });
+        pending = null;
+        return batch;
+    }
+
+    function captureWithScriptProcessor(limit) {
+        const size = 256;
+        const rate = context.sampleRate;
+        let origin;
+        let eligibleAt;
+        let cursor = 0;
+        let frames = [];
+        const process = event => {
+            if (!event.isTrusted || state !== "running") return;
+            const time = event.playbackTime;
+            if (origin === undefined) {
+                if (!attached || time < eligibleAt) return;
+                origin = time;
+            }
+            // Chromium double-buffers. Round render-clock deltas to the input
+            // block size and keep known skips visible in the cursor.
+            const start = Math.max(cursor, Math.round((time - origin) * rate / size) * size);
+            const count = Math.min(size, limit - start);
+            cursor = Math.min(limit, start + size);
+            if (count <= 0 || !attached || time < eligibleAt || frames.length === 64) return;
+            const channel = event.inputBuffer.getChannelData(0);
+            const buffer = new ArrayBuffer(count * 2);
+            const pcm = new DataView(buffer);
+            for (let i = 0; i < count; ++i) {
+                if (!Number.isFinite(channel[i])) return;
+                const sample = Math.max(-1, Math.min(1, channel[i]));
+                pcm.setInt16(i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+            }
+            frames.push([start, buffer]);
+        };
+        listen(sink, "audioprocess", process);
+        return {
+            connected() {
+                // Skip buffered input from before the first source connected.
+                eligibleAt = context.currentTime + size * 3 / rate;
+            },
+            stop() { unlisten(sink, "audioprocess", process); },
+            read() {
+                const batch = {cursor, frames};
+                frames = [];
+                return batch;
+            },
+        };
+    }
+
 })

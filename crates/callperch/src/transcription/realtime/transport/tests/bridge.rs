@@ -21,6 +21,10 @@ async fn read_audio(peer: &mut Peer, lengths: &[usize]) {
                 .all(|&pair| pair == [0x34, 0x12])
         );
     }
+    let padding = 2400_usize.saturating_sub(lengths.iter().sum());
+    if padding != 0 {
+        assert_padding(peer, padding).await;
+    }
     assert_eq!(
         receive(peer).await,
         json!({"type":"input_audio_buffer.commit"})

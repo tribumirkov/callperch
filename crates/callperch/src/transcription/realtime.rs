@@ -269,15 +269,19 @@ impl Realtime {
         {
             return Err(WireError::Limit);
         }
-        let bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         self.buffered_samples += pcm.len();
-        Ok(WireMessage(
+        Ok(Self::append_message(pcm))
+    }
+
+    fn append_message(pcm: &[i16]) -> WireMessage {
+        let bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        WireMessage(
             json!({
                 "type": "input_audio_buffer.append",
                 "audio": STANDARD.encode(bytes)
             })
             .to_string(),
-        ))
+        )
     }
 
     /// Commit the appended samples with their original capture range.

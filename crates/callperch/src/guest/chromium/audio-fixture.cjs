@@ -5,7 +5,7 @@ const path = "https://meet.google.com/abc-defg-hij";
 const hook = fs.readFileSync(__dirname + "/audio.js", "utf8");
 const processor = fs.readFileSync(__dirname + "/audio-worklet.js", "utf8");
 
-function fixture(rate = 24000) {
+function fixture(rate = 24000, pageUrl = path, moduleError) {
     class Events {
         listeners = new Map();
         addEventListener(name, fn) {
@@ -50,9 +50,11 @@ function fixture(rate = 24000) {
             assert.equal(options.sampleRate, 24000);
             this.sampleRate = rate;
             this.state = "suspended";
+            this.currentTime = 0;
             this.destination = {};
             this.audioWorklet = {
                 async addModule(source) {
+                    if (moduleError) throw {name: moduleError};
                     audioWorklet = vm.createContext({
                         AudioWorkletProcessor: class { port = {}; },
                         registerProcessor(name, worklet) {
@@ -70,6 +72,13 @@ function fixture(rate = 24000) {
             this.state = "running";
         }
         async close() { this.state = "closed"; }
+        createScriptProcessor(size, inputs, outputs) {
+            assert.deepEqual([size, inputs, outputs], [256, 1, 1]);
+            node = new Events();
+            node.connect = destination => assert.equal(destination, this.destination);
+            node.disconnect = () => {};
+            return node;
+        }
         createMediaStreamSource(stream) {
             const [track] = stream.tracks;
             return {
@@ -106,7 +115,7 @@ function fixture(rate = 24000) {
     }
 
     const window = new Events();
-    const location = {href: path};
+    const location = new URL(pageUrl);
     Object.assign(window, {
         top: window, navigation: new Events(), EventTarget: Events,
         RTCPeerConnection: Peer, RTCTrackEvent: TrackEvent, RTCRtpReceiver: Receiver,
@@ -115,7 +124,7 @@ function fixture(rate = 24000) {
         MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
     });
     vm.runInNewContext(`${hook}(path, "fixture-key", processor)`, {
-        window, location, path, processor,
+        window, location, path: pageUrl, processor,
         URL: {
             createObjectURL(blob) { opened++; return blob.source; },
             revokeObjectURL() { revoked++; },
@@ -147,6 +156,13 @@ function fixture(rate = 24000) {
         get blobs() { return [opened, revoked]; },
         render(at, samples) {
             node.render(at, sources.size ? samples : null, samples.length);
+        },
+        renderScript(at, value, isTrusted = true) {
+            context.currentTime = (at - 256) / rate;
+            node.emit("audioprocess", {
+                isTrusted, playbackTime: at / rate,
+                inputBuffer: {getChannelData: () => new Float32Array(256).fill(value)},
+            });
         },
         receive(peer, track, trusted = true, registered = true) {
             const receiver = new Receiver(track);
@@ -248,6 +264,46 @@ function fixture(rate = 24000) {
     assert.equal(await unsupported.control("start", path, 1000), false);
     assert.equal(unsupported.context.state, "closed");
     assert.deepEqual(unsupported.blobs, [0, 0]);
+    const teams = "https://teams.microsoft.com/meet/123456789012";
+    const fallback = fixture(24000, teams, "AbortError");
+    const fallbackPeer = new fallback.window.RTCPeerConnection();
+    const fallbackTrack = fallback.track();
+    assert.equal(await fallback.control("start", teams, 1200), true);
+    assert.deepEqual(fallback.blobs, [1, 1]);
+    fallback.renderScript(512, 0.5);
+    assert.equal((await fallback.control("read")).cursor, 0);
+    fallback.receive(fallbackPeer, fallbackTrack);
+    fallback.renderScript(768, 0.5);
+    fallback.renderScript(1024, 0.5, false);
+    assert.equal((await fallback.control("read")).cursor, 0);
+    fallback.renderScript(1024, 0.5);
+    const firstFallback = await fallback.control("read");
+    assert.equal(firstFallback.cursor, 256);
+    assert.equal(firstFallback.frames[0][0], 0);
+    assert.equal(firstFallback.frames[0][1], "0040".repeat(256));
+    fallbackTrack.muted = true;
+    fallbackTrack.emit("mute");
+    fallback.renderScript(1280, 0.5);
+    const silentFallback = await fallback.control("read");
+    assert.equal(silentFallback.cursor, 512);
+    assert.equal(silentFallback.frames.length, 0);
+    fallbackTrack.muted = false;
+    fallbackTrack.emit("unmute");
+    fallback.renderScript(2048, 0);
+    const lastFallback = await fallback.control("read");
+    assert.equal(lastFallback.cursor, 1200);
+    assert.equal(lastFallback.frames[0][0], 1024);
+    assert.equal(lastFallback.frames[0][1], "0000".repeat(176));
+    fallback.window.emit("pagehide");
+    assert.equal(await fallback.control("read"), null);
+    assert.equal(fallback.context.state, "closed");
+
+    for (const [url, error] of [[path, "AbortError"], [teams, "TypeError"]]) {
+        const blocked = fixture(24000, url, error);
+        assert.equal(await blocked.control("start", url, 1200), false);
+        assert.equal(blocked.context.state, "closed");
+        assert.deepEqual(blocked.blobs, [1, 1]);
+    }
     process.stdout.write(JSON.stringify({micOnly, overflow, muted, resumed}));
 })().catch(error => {
     process.stderr.write(String(error));
