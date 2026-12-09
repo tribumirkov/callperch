@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, future::pending};
 
 use chromiumoxide::cdp::browser_protocol::page::FrameId;
 
@@ -55,6 +55,7 @@ struct ScriptedBrowser<'a> {
     snapshots: Mutex<VecDeque<Result<Snapshot, ()>>>,
     requests: Mutex<Vec<TargetId>>,
     idle_opened: Mutex<bool>,
+    ongoing_inventory: Option<Vec<TargetInfo>>,
 }
 
 impl<'a> ScriptedBrowser<'a> {
@@ -64,6 +65,7 @@ impl<'a> ScriptedBrowser<'a> {
             snapshots: Mutex::new(snapshots.into()),
             requests: Mutex::new(Vec::new()),
             idle_opened: Mutex::new(false),
+            ongoing_inventory: None,
         }
     }
 
@@ -82,7 +84,14 @@ impl<'a> ScriptedBrowser<'a> {
 
 impl TargetCommands for ScriptedBrowser<'_> {
     async fn targets(&self) -> Result<Vec<TargetInfo>, ()> {
-        let mut snapshot = self.snapshots.lock().unwrap().pop_front().unwrap()?;
+        let mut snapshot = match self.snapshots.lock().unwrap().pop_front() {
+            Some(snapshot) => snapshot?,
+            None => Snapshot::new(
+                self.ongoing_inventory
+                    .clone()
+                    .expect("unexpected inventory"),
+            ),
+        };
         if *self.idle_opened.lock().unwrap() {
             snapshot.live.push(info("replacement-idle", None));
         }
@@ -135,10 +144,51 @@ async fn retires_transitive_pop_outs_while_preserving_setup_and_idle_tabs() {
     after_close.destroyed = vec![TargetId::new("grandchild")];
     let browser = ScriptedBrowser::new(&discovery, vec![Ok(during_capture), Ok(after_close)]);
 
-    assert_eq!(retire_targets(&browser, &discovery, root).await, Ok(()));
+    let namespace = NamespaceRetirement::default();
+    assert!(
+        namespace
+            .verify_cleanup(
+                Instant::now() + Duration::from_secs(2),
+                retire_targets(&browser, &discovery, root),
+            )
+            .await
+    );
+    // The account sidecar keeps serving with the same Chrome and setup tabs.
+    assert!(namespace.supervise(async { Ok(()) }).await.is_ok());
     browser.assert_requests(&["grandchild"]);
     assert!(!*browser.idle_opened.lock().unwrap());
     assert!(discovery.lock().unwrap().capture.is_none());
+}
+
+#[tokio::test]
+async fn retires_the_namespace_when_a_live_descendant_outlasts_cleanup() {
+    let (mut discovery, root) = capture();
+    let history = discovery.capture.as_mut().unwrap();
+    history.destroyed(&root.0);
+    history.created(&info("pop-out", Some("capture")));
+    let discovery = Mutex::new(discovery);
+    let mut browser = ScriptedBrowser::new(&discovery, Vec::new());
+    // CDP continues to answer both inventory and close commands, but Chrome
+    // keeps the pop-out live and sends no destruction event for it.
+    browser.ongoing_inventory = Some(vec![info("pop-out", None), info("setup", None)]);
+    let namespace = NamespaceRetirement::default();
+    let by = Instant::now() + Duration::from_millis(100);
+    let (verified, stopped) = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            namespace.verify_cleanup(by, retire_targets(&browser, &discovery, root)),
+            namespace.supervise(pending()),
+        )
+    })
+    .await
+    .unwrap();
+
+    assert!(!verified);
+    assert!(Instant::now() >= by);
+    assert!(stopped.is_err());
+    let requests = browser.requests.lock().unwrap();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|id| *id == TargetId::new("pop-out")));
+    assert!(discovery.lock().unwrap().capture.is_some());
 }
 
 #[tokio::test]
@@ -245,6 +295,29 @@ fn requires_an_observed_creation_and_refuses_to_retire_the_wrong_root() {
     };
     assert!(unacknowledged.bind(&TargetId::new("unobserved")).is_err());
     assert!(unacknowledged.capture.is_some());
+}
+
+#[tokio::test]
+async fn an_unverified_target_id_retires_the_namespace_without_closing_an_unrelated_tab() {
+    let (discovery, _) = capture();
+    let discovery = Mutex::new(discovery);
+    let browser = ScriptedBrowser::new(
+        &discovery,
+        vec![Ok(Snapshot::new(vec![info("setup", None)]))],
+    );
+    let namespace = NamespaceRetirement::default();
+    let wrong_root = CaptureTarget(TargetId::new("setup"));
+    assert!(
+        !namespace
+            .verify_cleanup(
+                Instant::now() + Duration::from_secs(2),
+                retire_targets(&browser, &discovery, wrong_root),
+            )
+            .await
+    );
+    assert!(namespace.supervise(async { Ok(()) }).await.is_err());
+    browser.assert_requests(&[]);
+    assert!(discovery.lock().unwrap().capture.is_some());
 }
 
 #[test]

@@ -17,7 +17,7 @@ function observeAccountMeeting(provider, url, account, entryRequested, request, 
         window.navigation.addEventListener("navigate", () => { state.redirected = true; });
     }
     if (state.redirected || state.entryRequested !== entryRequested) return "unsupported_navigation";
-    if (!meet && !request && !state.submittedScope && !state.prejoin) return "unsupported_navigation";
+    if (!meet && !request && !state.submittedScope) return "unsupported_navigation";
 
     const visible = node => node.checkVisibility({visibilityProperty: true, opacityProperty: true}) &&
         node.getBoundingClientRect().width > 0;
@@ -115,18 +115,15 @@ function observeAccountMeeting(provider, url, account, entryRequested, request, 
     if (state.submittedScope?.isConnected && visible(state.submittedScope)) return "wait";
     const selected = identity(true);
     if (selected !== "verified") return selected;
-    state.prejoin = true;
-    state.submittedScope = null;
+    // The Teams Personal /v2/ URL identifies the app shell. Entry requires a
+    // verified provider-owned prejoin identifier linking this exact control to
+    // the scheduled numeric meeting ID. That binding is still unverified.
+    if (!meet) return "room_unverified";
     if (!enabled(join[0]) ||
         find(/^(turn off microphone|turn off camera|mute mic|stop video)$/i).length) {
         return "prejoin";
     }
-    const continueWithoutDevices = find(/^continue without audio or video$/i);
-    if (!meet && continueWithoutDevices.length === 1) {
-        click(continueWithoutDevices[0], () => identity() === "verified");
-        return "prejoin";
-    }
-    if (continueWithoutDevices.length > 0) return "wait";
+    if (find(/^continue without audio or video$/i).length) return "wait";
     if (!click(join[0], () => identity() === "verified")) return "identity_required";
     state.entryRequested = true;
     return "join_requested";

@@ -43,8 +43,9 @@ Enter the exact invitation link on standard input, followed by the separate
 invitation passcode at the hidden prompt. For redirected input, put the
 passcode on the second line. Schedule with the same capture ID and link.
 The preparation expires after five minutes and can be read once. Callperch
-opens a fresh tab in the signed-in profile, submits the meeting ID and passcode,
-and waits for admission if the organizer uses a lobby.
+opens a fresh tab in the signed-in profile and submits the meeting ID and
+passcode. Teams Personal prejoin identification is pending. The current build
+stops with `policy_blocked` when Teams presents its generic prejoin.
 
 Close the capture and retrieve its transcript through the API. To stop the
 installation, signal the foreground launcher as usual. Reusing the same mount
@@ -56,13 +57,16 @@ can still require a fresh sign-in.
 The account browser uses the pinned Ubuntu 26.04 image in
 [`account-base.Dockerfile`](../images/account-base.Dockerfile). APT verifies
 Canonical's signed `resolute`, `resolute-updates`, and `resolute-security`
-indexes at `https://snapshot.ubuntu.com/ubuntu/20261209T120000Z/`. The native
+indexes at `https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/`. The native
 builder needs HTTPS access to `snapshot.ubuntu.com` and `dl.google.com` for
-the account packages. Canonical aims to retain snapshots for at least two
+the account packages and to `archive.ubuntu.com` for packages available there
+with the same checksum. The signed snapshot index selects each package and
+provides its checksum. Canonical aims to retain snapshots for at least two
 years. [Canonical's snapshot service](https://snapshot.ubuntu.com/)
 
 The build fetches `google-chrome-stable=159.0.8154.58-1` for amd64 through
-Google's signed APT index and checks the downloaded package against a pinned
+Google's APT index using the checked-in public repository key and pinned
+fingerprint. It checks the downloaded package against a pinned
 SHA-256. The image records the exact package URL, version, architecture, hash,
 and signing-key fingerprint in `/usr/local/share/callperch/chrome-package.txt`.
 [Google's signing-key documentation](https://www.google.com/linuxrepositories/)
@@ -82,3 +86,10 @@ stable index or package pool. For rollback, retain a `docker image save`
 archive of the previously verified service and browser images and record both
 IDs. Load the archive, verify both IDs, and rerun the image checks before
 selecting them for deployment.
+
+
+To reproduce a build after Google removes the pinned Chrome package, retain
+the original verified `.deb` in your build artifact archive. Set
+`CALLPERCH_CHROME_DEB` to the absolute path of that file when running
+`./scripts/build-account-images`. The build verifies the package checksum
+and metadata against the same pins before installation.

@@ -9,13 +9,27 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --no-cache ]]; then
     exit 2
 fi
 
+archive=$(mktemp -d)
+cleanup_archive() {
+    if [[ -f "$archive/google-chrome-stable.deb" ]]; then
+        unlink "$archive/google-chrome-stable.deb"
+    fi
+    rmdir "$archive"
+}
+trap cleanup_archive EXIT
+if [[ -n ${CALLPERCH_CHROME_DEB:-} ]]; then
+    test -f "$CALLPERCH_CHROME_DEB"
+    install -m 0444 "$CALLPERCH_CHROME_DEB" "$archive/google-chrome-stable.deb"
+fi
+
 service=callperch-service:account-build
 browser=callperch-account-browser:account-build
 
 # Link the image targets in the same build so the browser uses this invocation's
 # service binary and account base. The root .dockerignore is for the service.
 BUILDX_GIT_LABELS=1 BUILDX_GIT_CHECK_DIRTY=1 \
-    docker buildx bake --load --file - "$@" service account-browser <<EOF
+    docker buildx bake --load --file - --allow "fs.read=$archive" \
+    --set "account-base.contexts.chrome-archive=$archive" "$@" service account-browser <<EOF
 target "service" {
   context = "."
   dockerfile = "deploy/images/Dockerfile"

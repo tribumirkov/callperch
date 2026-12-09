@@ -22,8 +22,9 @@ use chromiumoxide::{
 };
 use futures_util::{Stream, stream::poll_fn};
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
@@ -37,6 +38,41 @@ const RETIRE_POLL: Duration = Duration::from_millis(25);
 const MAX_TARGET_EVIDENCE: usize = 4096;
 
 pub(super) struct CaptureTarget(TargetId);
+
+#[derive(Default)]
+pub(super) struct NamespaceRetirement(Notify);
+
+impl NamespaceRetirement {
+    pub(super) async fn supervise(
+        &self,
+        control: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            // Returning from the non-root PID 1 tears down Chrome and its
+            // descendants, even when CDP still responds. Skip graceful CDP
+            // shutdown on this path so another command cannot delay exit.
+            () = self.0.notified() => Err(io::Error::other("account browser cleanup unverified; retire namespace")),
+            result = control => result,
+        }
+    }
+
+    pub(super) async fn verify_cleanup(
+        &self,
+        by: Instant,
+        proof: impl Future<Output = Result<(), ()>>,
+    ) -> bool {
+        if super::before(by, proof).await == Some(Ok(())) {
+            return true;
+        }
+        self.request();
+        false
+    }
+
+    pub(super) fn request(&self) {
+        self.0.notify_one();
+    }
+}
 
 pub(super) struct AccountRuntime {
     browser: Browser,
@@ -229,12 +265,7 @@ impl AccountRuntime {
     }
 
     pub(super) async fn retire_capture(&self, target: CaptureTarget) -> Result<(), ()> {
-        timeout(
-            REQUEST_TIMEOUT,
-            retire_targets(&self.browser, &self.discovery, target),
-        )
-        .await
-        .map_err(|_| ())?
+        retire_targets(&self.browser, &self.discovery, target).await
     }
 
     pub(super) fn healthy(&self) -> bool {
@@ -424,7 +455,8 @@ impl CaptureHistory {
             }
         }
         // A new target with only an opener frame ID may have lost its opener
-        // before discovery. Leave it untouched and retain the slot while live.
+        // before discovery. Keep the slot fenced until destruction or
+        // namespace retirement.
         if live_owned.is_empty()
             && owned.is_subset(&self.destroyed)
             && self.unresolved.is_subset(&self.destroyed)

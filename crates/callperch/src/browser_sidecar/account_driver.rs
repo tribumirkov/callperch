@@ -9,7 +9,7 @@ use std::{
 use capture_core::JoinFailure;
 use chromiumoxide::Page;
 use rustix::fs::{Mode, OFlags, open};
-use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time::Instant};
 
 use crate::{
     guest::{Decision, chromium::AudioBatch},
@@ -19,7 +19,7 @@ use crate::{
 use super::{
     Driver, RunKey, SidecarLimits, UnixListener,
     account_page::{AccountPage, AccountRoute},
-    account_runtime::{AccountRuntime, CaptureTarget, startup_diagnostic},
+    account_runtime::{AccountRuntime, CaptureTarget, NamespaceRetirement, startup_diagnostic},
     capture::{Guest, Terminal},
     serve, sleep,
 };
@@ -31,6 +31,7 @@ use account_preparation::TeamsPreparation;
 #[derive(Clone)]
 struct Browser {
     runtime: Arc<AsyncMutex<AccountRuntime>>,
+    retirement: Arc<NamespaceRetirement>,
     profile: PathBuf,
     setup: PathBuf,
 }
@@ -42,22 +43,30 @@ struct Active {
 
 enum Phase {
     Idle,
-    Connecting(JoinHandle<Result<Active, ConnectError>>),
-    Active(Active),
+    Connecting(JoinHandle<Result<Active, ()>>),
+    Active(CaptureTarget),
     Reaping(JoinHandle<bool>),
     Reaped,
     Unverified,
 }
 
-struct ConnectError {
-    reason: JoinFailure,
-    // A failed request may have created an unobserved target.
-    verified: bool,
+impl Phase {
+    async fn cleanup_target(self) -> Result<CaptureTarget, ()> {
+        match self {
+            Self::Connecting(connector) => {
+                let active = connector.await.map_err(|_| ())??;
+                Ok(active.target)
+            }
+            Self::Active(target) => Ok(target),
+            _ => unreachable!("expected an outstanding account target"),
+        }
+    }
 }
 
 struct AccountDriver {
     browser: Browser,
     key: RunKey,
+    cleanup: Duration,
     phase: Phase,
 }
 
@@ -85,12 +94,14 @@ pub async fn serve_account_chromium(
         })?;
     let browser = Browser {
         runtime: Arc::new(AsyncMutex::new(runtime)),
+        retirement: Arc::default(),
         profile,
         setup: PathBuf::from("/run/callperch-setup"),
     };
     let factory = browser.clone();
     let health_probe = browser.clone();
-    let result = serve(
+    let cleanup = limits.cleanup;
+    let control = serve(
         listener,
         limits,
         async move {
@@ -109,15 +120,15 @@ pub async fn serve_account_chromium(
         move |key| AccountDriver {
             browser: factory.clone(),
             key,
+            cleanup,
             phase: Phase::Idle,
         },
-    )
-    .await;
+    );
+    browser.retirement.supervise(control).await?;
     let runtime = Arc::try_unwrap(browser.runtime)
         .map_err(|_| io::Error::other("account browser cleanup unverified"))?
         .into_inner();
-    let closed = runtime.close().await;
-    result.and(closed)
+    runtime.close().await
 }
 
 impl Driver for AccountDriver {
@@ -150,26 +161,29 @@ impl Driver for AccountDriver {
         let Phase::Connecting(task) = &mut self.phase else {
             unreachable!("account connection task was just assigned");
         };
-        let active = match task.await {
+        let Active { page, target } = match task.await {
             Ok(Ok(active)) => active,
-            Ok(Err(error)) => {
-                self.phase = if error.verified {
-                    Phase::Reaped
-                } else {
-                    Phase::Unverified
-                };
-                return Err(error.reason.into());
-            }
-            Err(_) => {
+            Ok(Err(())) | Err(_) => {
+                // Creation may have reached Chrome without a usable target ID.
                 self.phase = Phase::Unverified;
                 return Err(JoinFailure::BrowserLaunchFailed.into());
             }
         };
-        let guest = AccountGuest {
-            page: Some(AccountPage::new(active.page.clone(), route, identity)),
+        self.phase = Phase::Active(target);
+        let Phase::Active(target) = &self.phase else {
+            unreachable!("account target was just assigned");
         };
-        self.phase = Phase::Active(active);
-        Ok(guest)
+        // Keep the target in the driver if activation fails or is cancelled.
+        self.browser
+            .runtime
+            .lock()
+            .await
+            .activate(target)
+            .await
+            .map_err(|_| JoinFailure::BrowserLaunchFailed)?;
+        Ok(AccountGuest {
+            page: Some(AccountPage::new(page, route, identity)),
+        })
     }
 
     fn reap(&mut self) -> bool {
@@ -178,21 +192,21 @@ impl Driver for AccountDriver {
                 self.phase = Phase::Reaped;
                 true
             }
-            Phase::Connecting(connector) => {
+            phase @ (Phase::Connecting(_) | Phase::Active(_)) => {
                 let browser = self.browser.clone();
+                let by = Instant::now() + self.cleanup;
                 self.phase = Phase::Reaping(tokio::spawn(async move {
-                    match connector.await {
-                        Ok(Ok(active)) => browser.retire(active).await,
-                        Ok(Err(error)) => error.verified,
-                        Err(_) => false,
-                    }
+                    // The connection and target proof share the cleanup budget.
+                    // This task can request retirement after the control loop
+                    // has stopped polling this run's cleanup.
+                    browser
+                        .retirement
+                        .verify_cleanup(by, async {
+                            let target = phase.cleanup_target().await?;
+                            browser.runtime.lock().await.retire_capture(target).await
+                        })
+                        .await
                 }));
-                false
-            }
-            Phase::Active(active) => {
-                let browser = self.browser.clone();
-                self.phase =
-                    Phase::Reaping(tokio::spawn(async move { browser.retire(active).await }));
                 false
             }
             Phase::Reaping(mut task) => {
@@ -202,14 +216,31 @@ impl Driver for AccountDriver {
                         self.phase = Phase::Reaped;
                         true
                     }
-                    Some(_) => false,
+                    Some(Ok(false)) => false,
+                    Some(Err(_)) => {
+                        self.browser.retirement.request();
+                        false
+                    }
                     None => {
                         self.phase = Phase::Reaping(task);
                         false
                     }
                 }
             }
-            Phase::Unverified => false,
+            Phase::Unverified => {
+                self.browser.retirement.request();
+                false
+            }
+        }
+    }
+}
+
+impl Drop for AccountDriver {
+    fn drop(&mut self) {
+        // The control loop can exhaust its budget before observing the task's
+        // result. An outstanding phase still owns the slot at that point.
+        if !matches!(self.phase, Phase::Idle | Phase::Reaped) {
+            self.browser.retirement.request();
         }
     }
 }
@@ -255,33 +286,13 @@ impl Browser {
         Ok(value.to_owned())
     }
 
-    async fn acquire(&self) -> Result<Active, ConnectError> {
+    async fn acquire(&self) -> Result<Active, ()> {
         let runtime = self.runtime.lock().await;
         if !runtime.healthy() {
-            return Err(ConnectError {
-                reason: JoinFailure::BrowserLaunchFailed,
-                verified: false,
-            });
+            return Err(());
         }
-        let (page, target) = runtime.open_capture().await.map_err(|_| ConnectError {
-            reason: JoinFailure::BrowserLaunchFailed,
-            verified: false,
-        })?;
-        let active = Active { page, target };
-        if runtime.activate(&active.target).await.is_err() {
-            drop(runtime);
-            let verified = self.retire(active).await;
-            return Err(ConnectError {
-                reason: JoinFailure::BrowserLaunchFailed,
-                verified,
-            });
-        }
-        Ok(active)
-    }
-
-    async fn retire(&self, active: Active) -> bool {
-        let runtime = self.runtime.lock().await;
-        runtime.retire_capture(active.target).await.is_ok()
+        let (page, target) = runtime.open_capture().await?;
+        Ok(Active { page, target })
     }
 }
 
@@ -301,4 +312,54 @@ fn read_small(path: &Path, max: u64) -> io::Result<String> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_connector_or_missing_target_retires_the_namespace() {
+        let cancelled = tokio::spawn(pending());
+        cancelled.abort();
+        for connector in [cancelled, tokio::spawn(async { Err(()) })] {
+            let phase = Phase::Connecting(connector);
+            let namespace = NamespaceRetirement::default();
+            assert!(
+                !namespace
+                    .verify_cleanup(Instant::now() + Duration::from_secs(2), async {
+                        phase.cleanup_target().await?;
+                        panic!("failed connection cannot yield a verified target");
+                    })
+                    .await
+            );
+            assert!(namespace.supervise(async { Ok(()) }).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_connector_consumes_the_cleanup_budget() {
+        let connector = tokio::spawn(pending());
+        let abort = connector.abort_handle();
+        let phase = Phase::Connecting(connector);
+        let namespace = NamespaceRetirement::default();
+        let by = Instant::now() + Duration::from_millis(50);
+
+        let verified = timeout(
+            Duration::from_secs(2),
+            namespace.verify_cleanup(by, async {
+                phase.cleanup_target().await?;
+                panic!("a pending connector cannot yield a verified target");
+            }),
+        )
+        .await;
+        abort.abort();
+        assert!(!verified.unwrap());
+        assert!(Instant::now() >= by);
+        assert!(namespace.supervise(async { Ok(()) }).await.is_err());
+    }
 }

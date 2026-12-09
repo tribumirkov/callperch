@@ -113,17 +113,19 @@ function teamsFixture() {
     const code = new Input("", {"aria-label": "Passcode"}, {scope});
     const account = teamsAccount(result);
     const received = [];
+    const staleJoin = new Node("Join now", {}, {hidden: true});
     const ready = () => {
         scope.isConnected = false;
+        staleJoin.hidden = false;
         state.inputs = [];
-        state.controls = [account, new Node("Join now")];
+        state.controls = [account, staleJoin];
     };
     const submit = new Node("Join meeting", {}, {scope, action() {
         received.push({meetingId: id.value, passcode: code.value});
         ready();
     }});
     const open = new Node("Join with a meeting ID", {}, {action() {
-        state.controls = [account, submit];
+        state.controls = [account, submit, staleJoin];
         state.inputs = [id, code];
     }});
     state.controls = [account, open];
@@ -178,20 +180,31 @@ test("rejects a manual lobby or active call without an observed entry request", 
     }
 });
 
-test("Teams observes exact form values, then verifies prejoin, lobby and admission in order", () => {
+test("Teams submits the exact numeric ID and separate passcode, then blocks a stale prejoin", () => {
     const room = teamsFixture();
     prepare(room);
     assert.deepEqual(room.id.dispatched, [["input", request.meetingId], ["change", request.meetingId]]);
     assert.deepEqual(room.code.dispatched, [["input", request.passcode], ["change", request.passcode]]);
     assert.deepEqual(room.received, [request]);
-    assert.equal(room.inspect(), "join_requested");
+    assert.equal(room.inspect(), "room_unverified");
     room.state.controls = [new room.Node("Leave")];
     room.state.text = "You're waiting in the lobby";
-    assert.equal(room.inspect(null, true), "lobby");
+    assert.equal(room.inspect(), "identity_required");
     room.state.text = "";
     room.state.controls.push(new room.Node("People 2"), new room.Node("Share"));
-    assert.equal(room.inspect(null, true), "admitted");
-    assert.deepEqual(room.calls, ["Join with a meeting ID", "Join meeting", "Join now"]);
+    assert.equal(room.inspect(), "identity_required");
+    assert.deepEqual(room.calls, ["Join with a meeting ID", "Join meeting"]);
+});
+
+test("Teams ignores room-like labels, matching page text and unbound ID attributes", () => {
+    const room = teamsFixture();
+    prepare(room);
+    room.state.text = `Meeting ID: ${request.meetingId}`;
+    room.state.controls[1].attributes["data-meeting-id"] = request.meetingId;
+    room.state.controls[1].attributes.title = room.state.text;
+    room.state.controls.push(new room.Node("Continue without audio or video"));
+    assert.equal(room.inspect(), "room_unverified");
+    assert.deepEqual(room.calls, ["Join with a meeting ID", "Join meeting"]);
 });
 
 test("Teams rejects a preexisting prejoin and a wrong or changed meeting form", () => {
@@ -221,7 +234,8 @@ test("Teams distinguishes a Join now form submission from room entry", () => {
     room.submit.innerText = "Join now";
     prepare(room);
     assert.deepEqual(room.received, [request]);
-    assert.equal(room.inspect(), "join_requested");
+    assert.equal(room.inspect(), "room_unverified");
+    assert.deepEqual(room.calls, ["Join with a meeting ID", "Join now"]);
 });
 
 test("Teams checks the selected account again at prejoin and ignores unrelated matches", () => {
@@ -243,12 +257,12 @@ test("Teams opens the exact account menu and waits for its selected email", () =
     assert.deepEqual(room.calls, ["Account"]);
     room.account.attributes["aria-expanded"] = "true";
     prepare(room);
-    assert.equal(room.inspect(), "join_requested");
+    assert.equal(room.inspect(), "room_unverified");
 });
 
 test("Teams accepts an expanded selected-account menu only when linked and unambiguous", () => {
     for (const [id, emails, expectedDecision] of [
-        ["account-menu", [expected], "join_requested"],
+        ["account-menu", [expected], "room_unverified"],
         ["other-menu", [expected], "identity_required"],
         ["account-menu", ["other@example.test", expected], "identity_required"],
     ]) {
