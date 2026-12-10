@@ -51,12 +51,19 @@ RUN --mount=type=bind,from=bootstrap-ca,source=/etc/ssl/certs/ca-certificates.cr
        > /out/chrome-package.txt
 
 FROM ubuntu-snapshot
+# Some snapshot errors exhaust APT's per-file retries. Retry the full refresh
+# and require every index to pass APT's verification before using it.
 RUN --mount=type=bind,from=bootstrap-ca,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.crt \
     --mount=type=bind,from=chrome-package,source=/out,target=/mnt/chrome \
     --mount=type=bind,from=account-files,source=cache-ubuntu-packages.sh,target=/tmp/cache-ubuntu-packages.sh \
-    apt-get update -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt \
-       -o Acquire::Retries=3 -o APT::Update::Error-Mode=any \
-    && sh /tmp/cache-ubuntu-packages.sh -o APT::Get::Always-Include-Phased-Updates=true upgrade \
+    set -e; \
+    for attempt in 1 2 3; do \
+       if apt-get update -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt \
+          -o Acquire::Retries=3 -o APT::Update::Error-Mode=any; then break; fi; \
+       if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+       sleep "$((attempt * 5))"; \
+    done; \
+    sh /tmp/cache-ubuntu-packages.sh -o APT::Get::Always-Include-Phased-Updates=true upgrade \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
        -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt -o APT::Get::Always-Include-Phased-Updates=true \
     && printf '%s\n' 'repo_add_once="false"' 'repo_reenable_on_distupgrade="false"' > /etc/default/google-chrome \
