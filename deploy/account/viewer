@@ -15,17 +15,15 @@ test -S "$control"
 test "$(stat -c '%a:%u:%g' "$control")" = 600:10001:10001
 test ! -e "$setup/keyring-unlock"
 test ! -L "$setup/keyring-unlock"
-if ! mkdir "$lock"; then
-    echo 'A Callperch setup viewer is already open' >&2
-    exit 1
-fi
 vnc_pid=
 ws_pid=
 password_file=
 socket_entry=
 staged_started=false
-lock_entry=$(stat -c '%d:%i' "$lock")
+lock_entry=
+stop_requested=false
 cleanup() {
+    trap '' INT TERM
     for pid in "$ws_pid" "$vnc_pid"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
@@ -37,16 +35,30 @@ cleanup() {
         unlink "$socket" || true
     fi
     if [ -n "$password_file" ]; then unlink "$password_file" || true; fi
-    if [ ! -L "$lock" ] && [ "$(stat -c '%d:%i' "$lock" 2>/dev/null)" = "$lock_entry" ]; then
-        if [ "$staged_started" = true ] && [ ! -L "$staged" ] && [ -S "$staged" ] &&
-           [ "$(stat -c '%a:%u:%g' "$staged" 2>/dev/null)" = 600:10001:10001 ]; then
-            unlink "$staged" || true
+    if [ -n "$lock_entry" ] && [ ! -L "$lock" ] &&
+       [ "$(stat -c '%d:%i' "$lock" 2>/dev/null)" = "$lock_entry" ]; then
+        if [ "$staged_started" = true ] && [ ! -L "$staged" ] && [ -S "$staged" ]; then
+            staged_info=$(stat -c '%a:%u:%g:%d:%i' "$staged" 2>/dev/null || true)
+            case "$staged_info" in
+                600:10001:10001:*)
+                    if [ -z "$socket_entry" ] || [ "${staged_info#600:10001:10001:}" = "$socket_entry" ]; then
+                        unlink "$staged" || true
+                    fi
+                    ;;
+            esac
         fi
         rmdir "$lock"
     fi
 }
 trap cleanup EXIT
-trap 'exit 0' INT TERM
+# Record ownership of the lock and children before honoring a shutdown.
+trap 'stop_requested=true' INT TERM
+if ! mkdir "$lock"; then
+    echo 'A Callperch setup viewer is already open' >&2
+    exit 1
+fi
+lock_entry=$(stat -c '%d:%i' "$lock")
+if [ "$stop_requested" = true ]; then exit 0; fi
 
 test ! -e "$socket"
 test ! -L "$socket"
@@ -64,6 +76,8 @@ staged_started=true
 timeout --signal=TERM --kill-after=2 900 websockify --web /usr/share/novnc --unix-listen="$staged" \
     127.0.0.1:5900 >&2 &
 ws_pid=$!
+trap 'exit 0' INT TERM
+if [ "$stop_requested" = true ]; then exit 0; fi
 attempt=0
 until [ -S "$staged" ]; do
     kill -0 "$vnc_pid" "$ws_pid"
@@ -81,5 +95,6 @@ kill -0 "$vnc_pid" "$ws_pid"
 # Publish the socket only after cleanup knows which inode the viewer owns.
 ln -T "$staged" "$socket"
 unlink "$staged"
+staged_started=false
 printf '%s\n' "$password"
 wait "$ws_pid"
