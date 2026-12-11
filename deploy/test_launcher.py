@@ -435,10 +435,12 @@ class LauncherTest(unittest.TestCase):
         launcher.prepare_account()
         launcher.containers["browser"] = "b" * 64
         viewer = launcher.setup / "viewer.sock"
+        viewer_pending = launcher.setup / "viewer.pending.sock"
         lock = launcher.setup / "viewer.lock"
         preparation = launcher.setup / "8e98576f-d649-4650-829a-05c64c9d9061.teams-join.json"
         control = launcher.control / "control.sock"
         self.account_socket(viewer, 0o600)
+        self.account_socket(viewer_pending, 0o600)
         self.account_socket(control, 0o000)
         lock.mkdir(mode=0o700)
         preparation.touch(mode=0o600)
@@ -448,7 +450,7 @@ class LauncherTest(unittest.TestCase):
         staged.touch(mode=0o600)
         for path in (lock, preparation, second, staged):
             self.account_owners[path] = (10001, 10001)
-        artifacts = (launcher.unlock, viewer, lock, preparation, second, staged, control)
+        artifacts = (launcher.unlock, viewer, viewer_pending, lock, preparation, second, staged, control)
         with patch.object(launcher, "docker", side_effect=["", RuntimeError("remove failed")]):
             self.assertFalse(launcher.cleanup())
         self.assertTrue(all(path.exists() for path in artifacts))

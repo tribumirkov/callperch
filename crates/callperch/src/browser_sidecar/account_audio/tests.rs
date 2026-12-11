@@ -130,15 +130,28 @@ async fn run_fixture(browser: &Browser) {
         check(&page, "playRemote(440, 0)").await;
         audio.start(&url, 24_000 * 8).await.unwrap();
 
-        let silent_by = Instant::now() + Duration::from_millis(380);
-        let mut missing = false;
-        while Instant::now() < silent_by {
+        // Playback can report success before the worklet receives any input.
+        // Measure 380 ms on the sample clock, with a bound on startup time.
+        const SILENT_SAMPLES: u64 = 9_120;
+        let silent_by = Instant::now() + Duration::from_secs(4);
+        let mut missing_samples = 0;
+        while missing_samples < SILENT_SAMPLES && Instant::now() < silent_by {
             let batch = audio.read().await.unwrap();
             assert!(batch.frames.is_empty(), "silence promoted to ready PCM");
-            missing |= !batch.missing.is_empty();
+            for gap in batch.missing {
+                let samples = gap.samples();
+                assert_eq!(
+                    samples.start, missing_samples,
+                    "silence gap was discontinuous"
+                );
+                missing_samples = samples.end;
+            }
             sleep(Duration::from_millis(20)).await;
         }
-        assert!(missing, "silent input did not report a sample gap");
+        assert!(
+            missing_samples >= SILENT_SAMPLES,
+            "silent input reported {missing_samples} of {SILENT_SAMPLES} samples (cached peer: {cached_peer})"
+        );
         check(&other, "isReceiving()").await;
         check(
             &other,

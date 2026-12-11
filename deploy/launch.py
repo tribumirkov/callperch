@@ -2,9 +2,10 @@
 """Run one Callperch installation on a native Linux Docker host.
 
 Account setup uses /run/callperch/<router_namespace>/setup on the host and
-/run/callperch-setup in the browser. It holds viewer.sock, viewer.lock, and
-capture-scoped Teams preparation files. The launcher passes 1 to 4096 bytes through the
-keyring-unlock FIFO, which the browser entrypoint unlinks during bootstrap.
+/run/callperch-setup in the browser. It holds the viewer sockets and lock,
+and capture-scoped Teams preparation files. The launcher passes 1 to 4096
+bytes through the keyring-unlock FIFO, which the browser entrypoint unlinks
+during bootstrap.
 Use the launcher and account browser image from the same build. Unrecognized
 entries or unconfirmed container removal leave the host lease for recovery.
 """
@@ -628,6 +629,7 @@ table ip callperch_snat {{
                 attempt(self.clean_account_directory, self.setup, (
                     (self.unlock.name, stat.S_IFIFO, (0o400,), self.unlock_fifo),
                     ("viewer.sock", stat.S_IFSOCK, (0o600, 0o700), None),
+                    ("viewer.pending.sock", stat.S_IFSOCK, (0o600,), None),
                     ("viewer.lock", stat.S_IFDIR, (0o700,), None),
                 ), preparations=True)
                 attempt(self.clean_account_directory, self.control, (

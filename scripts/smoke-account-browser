@@ -147,11 +147,14 @@ PYVIEWER
     docker exec "$browser" /bin/sh -ec '
         kill -TERM "$(cat /tmp/callperch-viewer-probe.pid)"
         for attempt in $(seq 1 60); do
-            if ! test -e /run/callperch-setup/viewer.sock && ! test -e /run/callperch-setup/viewer.lock; then
+            if ! test -e /run/callperch-setup/viewer.sock &&
+               ! test -e /run/callperch-setup/viewer.pending.sock &&
+               ! test -e /run/callperch-setup/viewer.lock; then
                 exit 0
             fi
             sleep .1
         done
+        echo "Account browser viewer did not remove its sockets and lock" >&2
         exit 1
     '
     docker stop -t 16 "$browser" >/dev/null
