@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+umask 077
+
+profile=/run/callperch-profile
+setup=/run/callperch-setup
+unlock="$setup/keyring-unlock"
+runtime=/tmp/callperch-account
+export HOME="$profile/desktop"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_RUNTIME_DIR="$runtime"
+export DISPLAY=:17
+export XAUTHORITY="$runtime/Xauthority"
+export PULSE_RUNTIME_PATH="$runtime/pulse"
+export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+
+test ! -L "$setup"
+test -d "$setup"
+test "$(stat -c '%a:%u:%g' "$setup")" = 700:10001:10001
+test ! -L "$unlock"
+test -p "$unlock"
+test "$(stat -c '%a:%u:%g' "$unlock")" = 400:10001:10001
+mkdir "$runtime"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$PULSE_RUNTIME_PATH" "$profile/chromium"
+chmod 700 "$HOME" "$profile/chromium"
+touch "$XAUTHORITY"
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
+
+trap 'exit 1' INT TERM
+Xvfb "$DISPLAY" -screen 0 1440x900x24 -nolisten tcp -auth "$XAUTHORITY" &
+display_pid=$!
+pulseaudio -n -F /usr/local/share/callperch/account-pulse.conf \
+    --daemonize=no --exit-idle-time=-1 &
+audio_pid=$!
+
+cleanup() {
+    kill "$display_pid" "$audio_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+attempt=0
+until xdpyinfo >/dev/null 2>&1 && pactl info >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 40 ]; then
+        echo 'Account browser display or audio sink did not initialize' >&2
+        exit 1
+    fi
+    sleep .25
+done
+test "$(pactl get-default-sink)" = callperch
+export DBUS_SESSION_BUS_ADDRESS
+DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --address="unix:path=$runtime/bus" --print-address)
+(
+    # The launcher writes once and closes its FD. Remove the name while the
+    # pipe is open, and give its read end only to the keyring bootstrap.
+    exec 3< "$unlock"
+    unlink "$unlock"
+    exec gnome-keyring-daemon --unlock --components=secrets <&3 3<&- >/dev/null
+)
+exec "$@"

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+    echo "Usage: $0 NEW_SECCOMP_PROFILE_PATH" >&2
+    exit 2
+fi
+
+output=$1
+commit=cfe490d941f992655948eee8fd4fd94e1c4234bf
+digest=cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849
+candidate=$(mktemp)
+trap 'unlink "$candidate"' EXIT
+
+curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+    --output "$candidate" \
+    "https://raw.githubusercontent.com/microsoft/playwright/$commit/utils/docker/seccomp_profile.json"
+actual=$(sha256sum "$candidate" | cut -d ' ' -f 1)
+if [[ $actual != "$digest" ]]; then
+    echo 'Browser seccomp profile digest mismatch' >&2
+    exit 1
+fi
+(set -o noclobber; python3 - "$candidate" > "$output" <<'PYPROFILE'
+import json
+from pathlib import Path
+import sys
+
+profile = json.loads(Path(sys.argv[1]).read_bytes())
+rules = [rule for rule in profile["syscalls"] if rule["names"] == ["chroot"]]
+if len(rules) != 1 or rules[0]["includes"] != {"caps": ["CAP_SYS_CHROOT"]}:
+    sys.exit("Unexpected Chromium profile chroot rule")
+
+# Docker resolves this filter when the container starts. Chromium calls
+# chroot with capabilities belonging to its nested user namespace.
+rules[0]["includes"] = {}
+rules[0]["comment"] = "Chromium chroot in its own user namespace"
+print(json.dumps(profile, indent=2))
+PYPROFILE
+)

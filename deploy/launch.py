@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-"""Run one Callperch installation on a native Linux Docker host."""
+"""Run one Callperch installation on a native Linux Docker host.
+
+Account setup uses /run/callperch/<router_namespace>/setup on the host and
+/run/callperch-setup in the browser. It holds the viewer sockets and lock,
+and capture-scoped Teams preparation files. The launcher passes 1 to 4096
+bytes through the keyring-unlock FIFO, which the browser entrypoint unlinks
+during bootstrap.
+Use the launcher and account browser image from the same build. Unrecognized
+entries or unconfirmed container removal leave the host lease for recovery.
+"""
 
 import argparse
+import errno
 import http.client
 import ipaddress
 import json
@@ -23,8 +33,16 @@ RUNTIME = Path("/run/callperch")
 NETNS = Path("/run/netns")
 UID = 10001
 CONTROL = "/run/callperch-control"
+TEAMS_PREPARATION = re.compile(
+    r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+    r"\.teams-join\.json(?:\.[a-z0-9_]{8}\.pending)?"
+)
 SOCKET = f"{CONTROL}/control.sock"
 ENTRYPOINT = "/usr/local/bin/callperch"
+ACCOUNT_ENTRYPOINT = "/usr/local/bin/callperch-account-browser"
+ACCOUNT_SETUP = "/run/callperch-setup"
+MAX_UNLOCK_BYTES = 4096  # One atomic write to a Linux pipe.
+MOUNTINFO = Path("/proc/self/mountinfo")
 DOCKER = ("docker", "--host=unix:///var/run/docker.sock")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C"}
 DIGEST = r"sha256:[0-9a-f]{64}"
@@ -46,7 +64,8 @@ def config(path):
     data = json.loads(path.read_text())
     required = {"service_image", "browser_image", "router_namespace", "uplink",
                 "local_prefixes", "dns", "journal_directory", "service_env_file", "browser_seccomp"}
-    if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - {"port"}:
+    if (not isinstance(data, dict) or not required <= data.keys()
+            or data.keys() - required - {"port", "account_browser"}):
         raise ValueError("invalid deployment configuration keys")
     for key in ("service_image", "browser_image"):
         matching(data[key], PIN, f"{key} must be a repository digest or full local SHA-256 image ID")
@@ -71,6 +90,16 @@ def config(path):
         raise ValueError("invalid loopback port")
     for key in ("journal_directory", "service_env_file", "browser_seccomp"):
         data[key] = path_arg(data[key])
+    if "account_browser" in data:
+        account = data["account_browser"]
+        if not isinstance(account, dict) or account.keys() != {"profile_directory", "keyring_unlock_file"}:
+            raise ValueError("account_browser requires profile_directory and keyring_unlock_file")
+        paths = {key: path_arg(value) for key, value in account.items()}
+        if any(path.anchor != "/" or ".." in path.parts for path in paths.values()):
+            raise ValueError("account_browser requires canonical absolute paths")
+        data["account_browser"] = argparse.Namespace(**paths)
+    else:
+        data["account_browser"] = None
     return argparse.Namespace(**data)
 
 
@@ -88,6 +117,49 @@ def trusted_ancestors(path):
             raise ValueError("deployment file ancestors must be root-owned directories")
 
 
+def overlaps(left, right):
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def mount_device(info):
+    return f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+
+
+def mount_paths():
+    def unescape(path):
+        return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), path))
+
+    entries = []
+    for line in MOUNTINFO.read_bytes().decode(errors="surrogateescape").split("\n"):
+        if not line:
+            continue
+        device, root, target = line.split(" ", 5)[2:5]
+        entries.append((device, unescape(root), unescape(target)))
+    return entries
+
+
+def backing_paths(path, info, mounts):
+    # Compare paths within a filesystem, including aliases created by bind mounts.
+    device = mount_device(info)
+    ancestors = [(root, target) for mounted_device, root, target in mounts
+                 if mounted_device == device and path.is_relative_to(target)]
+    depth = max((len(target.parts) for _, target in ancestors), default=0)
+    return {(device, root / path.relative_to(target)) for root, target in ancestors if len(target.parts) == depth}
+
+
+def backing_overlap(left, right):
+    return any(device == other_device and overlaps(path, other_path)
+               for device, path in left for other_device, other_path in right)
+
+
+def verify_keyring_file(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)):
+        raise ValueError("keyring unlock file must be root-owned with mode 0400 or 0600")
+    if not 0 < info.st_size <= MAX_UNLOCK_BYTES:
+        raise ValueError("keyring unlock file must contain 1 to 4096 bytes")
+
+
 class Launcher:
     def __init__(self, settings):
         self.cfg = settings
@@ -97,6 +169,12 @@ class Launcher:
         self.edge = f"cp{self.token}"
         self.state = RUNTIME / settings.router_namespace
         self.control = self.state / "control"
+        self.setup = self.state / "setup"
+        self.unlock = self.setup / "keyring-unlock"
+        self.account_profile = None
+        self.account_key = None
+        self.unlock_fifo = None
+        self.failed_account_creates = {}
         self.containers = {}
         self.service_network = None
         self.ns_attached = False
@@ -179,19 +257,113 @@ class Launcher:
                for entry in json.loads(self.router("nft", "-j", "list", "tables"))["nftables"]):
             raise ValueError("router already has a Callperch policy table")
 
+    def prepare_account(self):
+        profile = self.cfg.account_browser.profile_directory
+        key = self.cfg.account_browser.keyring_unlock_file
+        trusted_ancestors(profile)
+        info = profile.lstat()
+        device = mount_device(info)
+        mounts = mount_paths()
+        roots = {(device, root) for mounted_device, root, target in mounts
+                 if mounted_device == device and target == profile}
+        if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (UID, UID)
+                or stat.S_IMODE(info.st_mode) != 0o700 or not roots or profile.resolve() != profile):
+            raise ValueError("account profile must be a private mounted volume owned by 10001:10001")
+
+        trusted_ancestors(key)
+        key_info = key.lstat()
+        verify_keyring_file(key_info)
+        if key.resolve() != key:
+            raise ValueError("keyring unlock file path must be canonical")
+        journal = self.cfg.journal_directory.resolve()
+        runtime = RUNTIME.resolve()
+        service_inputs = (self.cfg.service_env_file.resolve(), self.cfg.browser_seccomp.resolve())
+        other_paths = (journal, runtime, *service_inputs, key)
+        backing = {path: backing_paths(path, path.stat(), mounts) for path in other_paths}
+        if any(overlaps(profile, path) or backing_overlap(roots, backing[path]) for path in other_paths):
+            raise ValueError("account profile overlaps a deployment mount or input file")
+        # The service's existing recursive journal bind also exposes journal submounts.
+        journal_mounts = {(dev, root) for dev, root, target in mounts if target.is_relative_to(journal)}
+        if backing_overlap(roots, journal_mounts):
+            raise ValueError("account profile overlaps a journal submount")
+
+        if (overlaps(key, journal) or overlaps(key, runtime)
+                or backing_overlap(backing[key], backing[journal] | backing[runtime] | journal_mounts)):
+            raise ValueError("keyring unlock file overlaps a deployment mount")
+        with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as source:
+            unlock = os.fstat(source.fileno())
+            verify_keyring_file(unlock)
+            if not os.path.samestat(key_info, unlock):
+                raise ValueError("keyring unlock file changed before it was opened")
+            if any(os.path.samestat(unlock, path.stat()) for path in service_inputs):
+                raise ValueError("keyring unlock file must be separate from service_env_file and browser_seccomp")
+        self.setup.mkdir(mode=0o700)
+        self.setup.chmod(0o700)
+        os.chown(self.setup, UID, UID)
+        os.mkfifo(self.unlock, 0o400)
+        self.unlock_fifo = self.unlock.lstat()
+        self.unlock.chmod(0o400)
+        os.chown(self.unlock, UID, UID)
+        self.account_key = unlock
+        self.account_profile = info
+
+    def write_unlock(self, container):
+        key = self.cfg.account_browser.keyring_unlock_file
+        with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as source:
+            info = os.fstat(source.fileno())
+            verify_keyring_file(info)
+            if not os.path.samestat(info, self.account_key):
+                raise ValueError("keyring unlock file changed before browser bootstrap")
+            password = source.read(MAX_UNLOCK_BYTES + 1)
+        if not 0 < len(password) <= MAX_UNLOCK_BYTES:
+            raise ValueError("keyring unlock file must contain 1 to 4096 bytes")
+
+        while True:
+            self.alive(container)
+            try:
+                writer = os.open(self.unlock, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError as error:
+                if error.errno != errno.ENXIO:  # The bootstrap has not opened its read end yet.
+                    raise
+                time.sleep(0.2)
+                continue
+            try:
+                info = os.fstat(writer)
+                if not stat.S_ISFIFO(info.st_mode) or not os.path.samestat(info, self.unlock_fifo):
+                    raise RuntimeError("keyring bootstrap FIFO changed before handoff")
+                if os.write(writer, password) != len(password):
+                    raise RuntimeError("incomplete keyring bootstrap handoff")
+            finally:
+                os.close(writer)
+            return
+
     def create(self, role, image, entrypoint, flags, *command):
         name = f"{self.name}-{role}"
+        account = self.cfg.account_browser is not None
         if role == "service":
             journal = self.cfg.journal_directory.stat()
             name = f"cp-journal-{journal.st_dev:x}-{journal.st_ino:x}"
-        container = self.docker(
-            "create", "--pull=never", "--name", name, "--label", self.label,
-            "--restart=no", "--stop-signal=SIGTERM", "--no-healthcheck", "--init=false",
-            "--read-only", "--ipc=private",
-            "--user", f"{UID}:{UID}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--entrypoint", entrypoint, *flags, image, *command,
-        )
-        self.containers[role] = matching(container, r"[a-f0-9]{64}", "invalid container identity")
+        if role == "browser" and account:
+            profile = self.account_profile
+            name = f"cp-profile-{profile.st_dev:x}-{profile.st_ino:x}"
+        try:
+            container = self.docker(
+                "create", "--pull=never", "--name", name, "--label", self.label,
+                "--restart=no", "--stop-signal=SIGTERM", "--no-healthcheck", "--init=false",
+                "--read-only", "--ipc=private",
+                "--user", f"{UID}:{UID}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--entrypoint", entrypoint, *flags, image, *command,
+            )
+        except RuntimeError:
+            if account:
+                self.failed_account_creates[name] = role
+            raise
+        try:
+            self.containers[role] = matching(container, r"[a-f0-9]{64}", "invalid container identity")
+        except ValueError:
+            if account:
+                self.uncertain = True
+            raise
         self.docker("start", container)
         return container
 
@@ -249,8 +421,10 @@ table ip callperch_snat {{
         self.alive(keeper)
         return keeper
 
-    def bind(self, source, target, readonly=False):
+    def bind(self, source, target, readonly=False, recursive=True):
         suffix = ",readonly" if readonly else ""
+        if not recursive:
+            suffix += ",bind-recursive=disabled"
         return f"--mount=type=bind,src={source},dst={target}{suffix}"
 
     def wait(self, container, probe):
@@ -267,8 +441,19 @@ table ip callperch_snat {{
             return False
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != UID:
             raise RuntimeError("unexpected control socket type or owner")
-        # The sidecar tightens the mode immediately after binding.
-        return stat.S_IMODE(info.st_mode) == 0o600
+        # Guest publishes immediately. Account publishes only once its control
+        # loop starts, after the initialized Chrome passes its sandbox checks.
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            return False
+        if self.cfg.account_browser is not None:
+            if info.st_gid != UID:
+                raise RuntimeError("unexpected account control socket group")
+            try:
+                self.unlock.lstat()
+            except FileNotFoundError:
+                return True
+            raise RuntimeError("keyring bootstrap FIFO still present at readiness")
+        return True
 
     def http_ready(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.cfg.port, timeout=1)
@@ -280,20 +465,40 @@ table ip callperch_snat {{
         finally:
             connection.close()
 
-    def start(self):
-        keeper = self.configure_network()
-        browser = self.create(
+    def start_browser(self, keeper):
+        account = self.cfg.account_browser
+        pids, tmp = (256, 128) if account is None else (512, 192)
+        flags = [f"--network=container:{keeper}", "--memory=2g", "--cpus=2", f"--pids-limit={pids}",
+                 "--shm-size=128m", f"--security-opt=seccomp={self.cfg.browser_seccomp}",
+                 f"--tmpfs=/tmp:rw,nosuid,nodev,noexec,size={tmp}m,mode=1777"]
+        control = [self.bind(self.control, CONTROL), f"--env=CALLPERCH_BROWSER_SOCKET={SOCKET}"]
+        if account is not None:
+            profile = account.profile_directory
+            if self.account_profile is None or not os.path.samestat(self.account_profile, profile.lstat()):
+                raise RuntimeError("verified account profile changed before browser start")
+            container = self.create(
+                "browser", self.cfg.browser_image, ACCOUNT_ENTRYPOINT,
+                [*flags, self.bind(profile, "/run/callperch-profile", recursive=False),
+                 self.bind(self.setup, ACCOUNT_SETUP, recursive=False), *control],
+            )
+            self.write_unlock(container)
+            return container
+        return self.create(
             "browser", self.cfg.browser_image, ENTRYPOINT,
-            [f"--network=container:{keeper}", "--memory=2g", "--cpus=2", "--pids-limit=256",
-             "--shm-size=128m", f"--security-opt=seccomp={self.cfg.browser_seccomp}",
-             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777",
+            [*flags,
              f"--tmpfs=/run/callperch-profiles:rw,nosuid,nodev,noexec,size=256m,mode=0700,uid={UID},gid={UID}",
-             self.bind(self.control, CONTROL), f"--env=CALLPERCH_BROWSER_SOCKET={SOCKET}",
+             *control,
              "--env=CALLPERCH_CHROMIUM_EXECUTABLE=/usr/bin/chromium",
              "--env=CALLPERCH_BROWSER_PROFILE_ROOT=/run/callperch-profiles", "--env=HOME=/tmp"],
             "browser-sidecar",
         )
+
+    def start(self):
+        keeper = self.configure_network()
+        browser = self.start_browser(keeper)
         self.wait(browser, self.socket_ready)
+        if self.cfg.account_browser is not None:
+            self.alive(browser)
         network = self.docker(
             "network", "create", "--driver=bridge", "--ipv6=false",
             "--opt=com.docker.network.bridge.gateway_mode_ipv4=nat",
@@ -319,6 +524,50 @@ table ip callperch_snat {{
             for container in (service, browser, keeper):
                 self.alive(container)
             time.sleep(1)
+
+    def recover_account_creates(self):
+        # A failed CLI response can leave a container behind. A conflicting
+        # profile name owned by another launcher will have a different label.
+        names = self.docker("container", "ls", "--all", "--no-trunc",
+                            "--filter", f"label={self.label}", "--format", "{{.Names}} {{.ID}}")
+        for line in names.splitlines():
+            name, identity = line.split()
+            if role := self.failed_account_creates.get(name):
+                self.containers[role] = matching(identity, r"[a-f0-9]{64}", "invalid container identity")
+        self.failed_account_creates.clear()
+
+    def clean_account_directory(self, directory, entries, *, preparations=False):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return
+        if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (UID, UID)
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError(f"unexpected account runtime directory: {directory.name}")
+        # At this point Docker removal has excluded the browser and service
+        # from the directory. Only the trusted host administrator can use it.
+        if preparations:
+            entries = (*entries, *(
+                (entry.name, stat.S_IFREG, (0o600,), None) for entry in directory.iterdir()
+                if TEAMS_PREPARATION.fullmatch(entry.name)
+            ))
+        for name, file_type, modes, original in entries:
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_IFMT(info.st_mode) != file_type or stat.S_IMODE(info.st_mode) not in modes
+                    or (info.st_uid, info.st_gid) != (UID, UID)
+                    or (file_type == stat.S_IFREG and info.st_nlink != 1)
+                    or (file_type == stat.S_IFIFO
+                        and (original is None or not os.path.samestat(info, original)))):
+                raise ValueError(f"unexpected account runtime entry: {directory.name}/{name}")
+            if file_type == stat.S_IFDIR:
+                path.rmdir()
+            else:
+                path.unlink()
+        directory.rmdir()
 
     def cleanup(self):
         self.deadline = None
@@ -347,6 +596,8 @@ table ip callperch_snat {{
                 if removed is not None:
                     del self.containers[role]
 
+        if self.failed_account_creates and not self.uncertain:
+            attempt(self.recover_account_creates)
         retire("service", 16)
         retire("browser", 11)
         if self.service_network and "service" not in self.containers:
@@ -374,8 +625,23 @@ table ip callperch_snat {{
         if self.ns_attached and attempt(self.run, "ip", "netns", "delete", self.name) is not None:
             self.ns_attached = False
         if clean and not self.uncertain:
-            # rmdir preserves every unexpected directory entry, including a stale socket.
-            attempt(remove_entry, self.control.rmdir)
+            if self.cfg.account_browser is not None:
+                attempt(self.clean_account_directory, self.setup, (
+                    (self.unlock.name, stat.S_IFIFO, (0o400,), self.unlock_fifo),
+                    ("viewer.sock", stat.S_IFSOCK, (0o600, 0o700), None),
+                    ("viewer.pending.sock", stat.S_IFSOCK, (0o600,), None),
+                    ("viewer.lock", stat.S_IFDIR, (0o700,), None),
+                ), preparations=True)
+                attempt(self.clean_account_directory, self.control, (
+                    ("control.sock", stat.S_IFSOCK, (0o000, 0o600, 0o700), None),
+                ))
+                if clean:
+                    remaining = attempt(lambda: set(self.state.iterdir()) - {self.state / "run"})
+                    if remaining:
+                        clean = False
+                        print("cleanup: unexpected account launcher state entry", file=sys.stderr)
+            else:
+                attempt(remove_entry, self.control.rmdir)
             if clean:
                 attempt(remove_entry, (self.state / "run").unlink)
                 attempt(remove_entry, self.state.rmdir)
@@ -428,6 +694,8 @@ def main():
         os.chown(launcher.control, UID, UID)
         signal.signal(signal.SIGTERM, launcher.stop)
         signal.signal(signal.SIGINT, launcher.stop)
+        if settings.account_browser is not None:
+            launcher.prepare_account()
         launcher.verify_inputs()
         launcher.start()
     except (OSError, ValueError, RuntimeError, KeyError) as error:

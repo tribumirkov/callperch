@@ -51,6 +51,14 @@ Browser image release and consented live Google Meet, Microsoft Teams and
 OpenAI checks remain pending. A full capture installation requires a
 separately qualified browser image.
 
+### Use a dedicated signed-in account
+
+On AMD64 Linux, [set up the account browser](deploy/account/README.md) to use
+a persistent Chrome profile for Meet and Teams. An operator signs in once
+through a temporary SSH-forwarded viewer and can reopen it if a provider
+requires verification. Schedule and retrieve captures through the same
+private API.
+
 ### Start on a native Linux Docker host
 
 Use rootful Docker Engine 28 or newer with its local Unix socket, Python 3,
@@ -85,9 +93,10 @@ trusted checkout. The launcher is the foreground supervisor for both roles.
    `/usr/local/bin/callperch` and declares zero image volumes. The browser
    image also supplies `/bin/sh`, `sleep`, a sandbox-capable
    `/usr/bin/chromium`, and the local browser runtime dependencies. Supply its
-   reviewed, default-deny OCI seccomp JSON at `browser_seccomp`. Verify
-   Chromium namespace and Seccomp-BPF sandboxing with that exact image,
-   profile, and host.
+   reviewed, default-deny OCI seccomp JSON at `browser_seccomp`.
+   `./scripts/fetch-browser-seccomp NEW_SECCOMP_PROFILE_PATH` downloads and
+   verifies the pinned Chromium profile. Verify namespace and Seccomp-BPF
+   sandboxing with the exact image, profile, and host.
 4. Mount an encrypted filesystem at `journal_directory` and make its root
    `10001:10001`, mode `0700`. Keep its ancestors under root ownership.
    Filesystem encryption protects the database and SQLite side files. Callperch

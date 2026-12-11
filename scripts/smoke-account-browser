@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $1 =~ ^sha256:[a-f0-9]{64}$ || ! -f $2 ]]; then
+    echo "Usage: $0 LOCAL_AMD64_ACCOUNT_BROWSER_IMAGE_ID SEC_COMP_PROFILE" >&2
+    exit 2
+fi
+image=$1
+seccomp=$(realpath "$2")
+volume_prefix="cp-account-smoke-$(openssl rand -hex 6)"
+volumes=()
+browser=
+cleanup() {
+    if [[ -n "$browser" ]]; then docker rm -f "$browser" >/dev/null; fi
+    if [ "${#volumes[@]}" -gt 0 ]; then docker volume rm "${volumes[@]}" >/dev/null; fi
+}
+trap cleanup EXIT
+
+test "$(docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}} {{.Config.User}}' "$image")" \
+    = "$image linux amd64 10001:10001"
+for role in profile control setup; do
+    volumes+=("$(docker volume create "$volume_prefix-$role")")
+done
+mounts=(--mount "type=volume,source=$volume_prefix-profile,target=/run/callperch-profile"
+        --mount "type=volume,source=$volume_prefix-control,target=/run/callperch-control"
+        --mount "type=volume,source=$volume_prefix-setup,target=/run/callperch-setup")
+helper=(docker run --rm --pull=never --network=none --read-only --cap-drop=ALL
+        --cap-add=CHOWN --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges
+        --user 0:0 --entrypoint /bin/sh "${mounts[@]}" "$image")
+"${helper[@]}" -ec '
+    umask 077
+    printf "%s\n" fixture@callperch.invalid > /run/callperch-profile/meet-account
+    chown 10001:10001 /run/callperch-profile/meet-account
+    for path in /run/callperch-profile /run/callperch-control /run/callperch-setup; do
+        chmod 700 "$path"
+        chown 10001:10001 "$path"
+    done
+'
+
+keyring_key=$(openssl rand -hex 32)
+for replacement in 1 2; do
+    "${helper[@]}" -ec '
+        mkfifo -m 400 /run/callperch-setup/keyring-unlock
+        chown 10001:10001 /run/callperch-setup/keyring-unlock
+    '
+    browser=$(docker run -d --pull=never --network=none --user 10001:10001 \
+        --cap-drop=ALL --read-only --security-opt=no-new-privileges --security-opt="seccomp=$seccomp" \
+        --memory=2g --pids-limit=512 --shm-size=128m \
+        --tmpfs=/tmp:rw,nosuid,nodev,noexec,size=192m,mode=1777 "${mounts[@]}" \
+        -e CALLPERCH_BROWSER_SOCKET=/run/callperch-control/control.sock "$image")
+    if ! printf '%s' "$keyring_key" | docker run --rm -i --pull=never --network=none --read-only \
+        --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges \
+        --user 0:0 --entrypoint /usr/bin/timeout "${mounts[@]}" "$image" \
+        15 /bin/sh -ec 'cat > /run/callperch-setup/keyring-unlock'; then
+        docker logs --tail 30 "$browser" >&2
+        exit 1
+    fi
+    ready=false
+    for attempt in $(seq 1 60); do
+        if docker exec "$browser" /bin/sh -ec '
+            test ! -e /run/callperch-setup/keyring-unlock &&
+            test "$(stat -c %a /run/callperch-control/control.sock)" = 600 &&
+            test -f "/run/callperch-profile/chromium/Local State"
+        ' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        if [[ "$(docker inspect --format '{{.State.Running}}' "$browser")" != true ]]; then break; fi
+        sleep 1
+    done
+    if [[ "$ready" != true ]]; then
+        docker logs --tail 30 "$browser" >&2
+        exit 1
+    fi
+    test -z "$(docker port "$browser")"
+    if ! docker exec -i "$browser" python3 - <<'PYTEST'
+import json
+import socket
+import struct
+import time
+
+key = {"capture": [1] * 16, "run": 1}
+
+def request(body, read):
+    data = json.dumps({"key": key, "body": body}).encode()
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(12)
+        connection.connect("/run/callperch-control/control.sock")
+        connection.sendall(struct.pack("!BI", 1, len(data)) + data)
+        with connection.makefile("rb") as reader:
+            return read(reader)
+
+def response(reader):
+    version, size = struct.unpack("!BI", reader.read(5))
+    assert version == 1 and 0 < size <= 8192
+    result = json.loads(reader.read(size))
+    assert result["key"] == key
+    return result["body"]
+
+def reap():
+    return request({"type": "cancel_or_reap", "cleanup_ms": 2000}, response)
+
+def capture(reader):
+    assert response(reader) == {"type": "launch_ack", "status": "requested"}
+    assert response(reader) == {"type": "browser_started"}
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        reply = reap()
+        if reply == {"type": "reap_ack", "status": "reaped"}:
+            return
+        assert reply == {"type": "reap_ack", "status": "pending"}, reply
+        time.sleep(.1)
+    raise AssertionError("capture did not confirm browser cleanup")
+
+# The fixture uses a syntactically valid room code inside a network-disabled
+# namespace. It exercises creation and retirement without contacting Google.
+request({
+    "type": "launch", "link": "https://meet.google.com/abc-defg-hij",
+    "launch_ms": 8000, "admit_ms": 10000, "stop_ms": 20000,
+}, capture)
+PYTEST
+    then
+        docker logs --tail 30 "$browser" >&2
+        exit 1
+    fi
+    docker exec -d "$browser" /bin/sh -ec '
+        umask 077
+        echo "$$" > /tmp/callperch-viewer-probe.pid
+        exec /usr/local/bin/callperch-account-viewer > /tmp/callperch-viewer-probe.log 2>&1
+    '
+    docker exec -i "$browser" python3 - <<'PYVIEWER'
+import os
+import socket
+import time
+
+path = "/run/callperch-setup/viewer.sock"
+deadline = time.monotonic() + 12
+while not os.path.exists(path) and time.monotonic() < deadline:
+    time.sleep(.1)
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(4)
+    client.connect(path)
+    client.sendall(b"GET /vnc.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    reply = client.recv(4096)
+    assert reply.startswith(b"HTTP/1.1 200") or reply.startswith(b"HTTP/1.0 200"), reply.splitlines()[0]
+PYVIEWER
+    docker exec "$browser" /bin/sh -ec '
+        kill -TERM "$(cat /tmp/callperch-viewer-probe.pid)"
+        for attempt in $(seq 1 60); do
+            if ! test -e /run/callperch-setup/viewer.sock &&
+               ! test -e /run/callperch-setup/viewer.pending.sock &&
+               ! test -e /run/callperch-setup/viewer.lock; then
+                exit 0
+            fi
+            sleep .1
+        done
+        echo "Account browser viewer did not remove its sockets and lock" >&2
+        exit 1
+    '
+    docker stop -t 16 "$browser" >/dev/null
+    if [[ "$(docker inspect --format '{{.State.ExitCode}}' "$browser")" != 0 ]]; then
+        docker logs --tail 30 "$browser" >&2
+        exit 1
+    fi
+    docker rm "$browser" >/dev/null
+    browser=
+done
+echo "Offline startup, capture retirement, private viewer, and retained profile passed for $image"

@@ -32,7 +32,7 @@ use tokio::{
 };
 use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
-mod audio;
+pub(crate) mod audio;
 mod teams;
 
 #[cfg(all(test, unix))]
@@ -196,7 +196,9 @@ impl ChromiumGuest {
     pub async fn start_audio(&mut self, sample_limit: u64) -> Result<(), PageError> {
         let audio = self.audio.as_mut().ok_or(PageError::AudioUnavailable)?;
         let session = self.session.take().ok_or(PageError::SessionLost)?;
-        audio.start(&session, sample_limit).await?;
+        audio
+            .start(&session.page, &session.audio_key, sample_limit)
+            .await?;
         self.session = Some(session);
         Ok(())
     }
@@ -206,7 +208,7 @@ impl ChromiumGuest {
     pub async fn read_audio(&mut self) -> Result<AudioBatch, PageError> {
         let audio = self.audio.as_mut().ok_or(PageError::AudioUnavailable)?;
         let session = self.session.take().ok_or(PageError::SessionLost)?;
-        let batch = audio.read(&session).await?;
+        let batch = audio.read(&session.page, &session.audio_key).await?;
         self.session = Some(session);
         Ok(batch)
     }
@@ -391,7 +393,7 @@ async fn wait_for_document<F: Future<Output = Result<bool, PageError>>>(
     .map_err(|_| PageError::Timeout)?
 }
 
-async fn drive_browser(mut events: impl Stream<Item = Result<(), CdpError>> + Unpin) {
+pub(crate) async fn drive_browser(mut events: impl Stream<Item = Result<(), CdpError>> + Unpin) {
     while let Some(event) = events.next().await {
         match event {
             Ok(()) => {}
@@ -416,7 +418,9 @@ fn is_request_metadata(raw: &str) -> bool {
             .is_some_and(|id| !id.is_empty())
 }
 
-async fn command<T>(future: impl Future<Output = Result<T, CdpError>>) -> Result<T, PageError> {
+pub(crate) async fn command<T>(
+    future: impl Future<Output = Result<T, CdpError>>,
+) -> Result<T, PageError> {
     command_with_timeout(COMMAND_TIMEOUT, future).await
 }
 
@@ -456,11 +460,11 @@ async fn call_function(
 ) -> Result<Value, PageError> {
     let mut call = CallFunctionOnParams::new(function);
     call.execution_context_id = Some(context);
-    self::call(session, call, arguments).await
+    self::call(&session.page, call, arguments).await
 }
 
 async fn call(
-    session: &Session,
+    page: &Page,
     mut call: CallFunctionOnParams,
     arguments: impl IntoIterator<Item = Value>,
 ) -> Result<Value, PageError> {
@@ -476,7 +480,7 @@ async fn call(
     );
     call.silent = Some(true);
     call.return_by_value = Some(true);
-    let response = command(session.page.execute(call)).await?.result;
+    let response = command(page.execute(call)).await?.result;
     if response.exception_details.is_some() {
         return Err(PageError::InvalidEvidence);
     }

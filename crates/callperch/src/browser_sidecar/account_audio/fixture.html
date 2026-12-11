@@ -1,0 +1,64 @@
+<!doctype html>
+<title>Callperch synthetic remote audio</title>
+<script>
+const hookAtFirstScript = typeof window.__callperchAccountAudio === "function";
+const prefixed = window.webkitRTCPeerConnection;
+const send = new RTCPeerConnection();
+const receive = window.fixtureCachedReceiver ?? new (prefixed ?? RTCPeerConnection)();
+let oscillator, level, player;
+
+async function iceComplete(peer) {
+    if (peer.iceGatheringState === "complete") return;
+    await new Promise(resolve => {
+        peer.addEventListener("icegatheringstatechange", function ready() {
+            if (peer.iceGatheringState !== "complete") return;
+            peer.removeEventListener("icegatheringstatechange", ready);
+            resolve();
+        });
+    });
+}
+
+async function playRemote(frequency, volume) {
+    const context = new AudioContext();
+    await context.resume();
+    const output = context.createMediaStreamDestination();
+    oscillator = context.createOscillator();
+    oscillator.frequency.value = frequency;
+    level = context.createGain();
+    level.gain.value = volume;
+    oscillator.connect(level).connect(output);
+    oscillator.start();
+    send.addTrack(output.stream.getAudioTracks()[0], output.stream);
+    const playing = new Promise((resolve, reject) => {
+        receive.ontrack = event => {
+            player = document.createElement("audio");
+            document.body.append(player);
+            player.srcObject = event.streams[0];
+            // This second reference must not cause the receiver to be attached twice.
+            const duplicate = document.createElement("audio");
+            duplicate.srcObject = new MediaStream([event.track]);
+            duplicate.muted = true;
+            document.body.append(duplicate);
+            Promise.all([player.play(), duplicate.play()]).then(resolve, reject);
+        };
+    });
+    await send.setLocalDescription(await send.createOffer());
+    await iceComplete(send);
+    await receive.setRemoteDescription(send.localDescription);
+    await receive.setLocalDescription(await receive.createAnswer());
+    await iceComplete(receive);
+    await send.setRemoteDescription(receive.localDescription);
+    await playing;
+    return !player.muted && !player.paused;
+}
+
+async function isReceiving() {
+    for (const report of (await receive.getStats()).values()) {
+        if (report.type === "inbound-rtp" && report.kind === "audio" &&
+            report.totalAudioEnergy > 0 && !player.muted && !player.paused &&
+            player.srcObject.getAudioTracks()[0] === receive.getReceivers()[0].track) return true;
+    }
+    return false;
+}
+</script>
+<body></body>

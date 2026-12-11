@@ -1,10 +1,13 @@
 use std::num::NonZeroU32;
 
 use capture_core::audio::{AudioTimeline, SampleInterval};
-use chromiumoxide::cdp::js_protocol::runtime::{CallFunctionOnParams, RemoteObjectId};
+use chromiumoxide::{
+    Page,
+    cdp::js_protocol::runtime::{CallFunctionOnParams, RemoteObjectId},
+};
 use serde_json::{Value, json};
 
-use super::{PageError, Session, call};
+use super::{PageError, call};
 
 pub const PCM_SAMPLE_RATE: NonZeroU32 = NonZeroU32::new(24_000).unwrap();
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
@@ -34,14 +37,14 @@ pub(crate) struct FrameSpeaker {
     pub participant: crate::browser_control::SpeakerLabel,
 }
 
-pub(super) struct Audio {
+pub(crate) struct Audio {
     pub(super) control: RemoteObjectId,
     pub(super) url: String,
     timeline: Option<AudioTimeline>,
 }
 
 impl Audio {
-    pub(super) fn admitted(control: RemoteObjectId, url: String) -> Self {
+    pub(crate) fn admitted(control: RemoteObjectId, url: String) -> Self {
         Self {
             control,
             url,
@@ -63,41 +66,42 @@ impl Audio {
 
     async fn request(
         &self,
-        session: &Session,
+        page: &Page,
+        key: &str,
         action: &str,
         limit: Option<u64>,
     ) -> Result<Value, PageError> {
         call(
-            session,
+            page,
             self.command(action),
-            [
-                json!(session.audio_key),
-                json!(action),
-                json!(self.url),
-                json!(limit),
-            ],
+            [json!(key), json!(action), json!(self.url), json!(limit)],
         )
         .await
     }
 
-    pub(super) async fn start(&mut self, session: &Session, limit: u64) -> Result<(), PageError> {
+    pub(crate) async fn start(
+        &mut self,
+        page: &Page,
+        key: &str,
+        limit: u64,
+    ) -> Result<(), PageError> {
         if self.timeline.is_some() || limit > MAX_SAFE_OFFSET {
             return Err(PageError::InvalidAudio);
         }
         let timeline =
             AudioTimeline::new(PCM_SAMPLE_RATE, limit).map_err(|_| PageError::InvalidAudio)?;
-        if self.request(session, "start", Some(limit)).await? != Value::Bool(true) {
+        if self.request(page, key, "start", Some(limit)).await? != Value::Bool(true) {
             return Err(PageError::AudioUnavailable);
         }
         self.timeline = Some(timeline);
         Ok(())
     }
 
-    pub(super) async fn read(&mut self, session: &Session) -> Result<AudioBatch, PageError> {
+    pub(crate) async fn read(&mut self, page: &Page, key: &str) -> Result<AudioBatch, PageError> {
         if self.timeline.is_none() {
             return Err(PageError::AudioUnavailable);
         }
-        let value = self.request(session, "read", None).await?;
+        let value = self.request(page, key, "read", None).await?;
         if value.is_null() {
             return Err(PageError::AudioUnavailable);
         }
