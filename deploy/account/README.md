@@ -57,7 +57,7 @@ can still require a fresh sign-in.
 The account browser uses the pinned Ubuntu 26.04 image in
 [`account-base.Dockerfile`](../images/account-base.Dockerfile). APT verifies
 Canonical's signed `resolute`, `resolute-updates`, and `resolute-security`
-indexes at `https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/`. The native
+indexes at `https://snapshot.ubuntu.com/ubuntu/20261218T000000Z/`. The native
 builder needs HTTPS access to `snapshot.ubuntu.com` and `dl.google.com` for
 the account packages and to `archive.ubuntu.com` for packages available there
 with the same checksum. The signed snapshot index selects each package and

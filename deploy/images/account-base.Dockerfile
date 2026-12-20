@@ -7,7 +7,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources \
     && printf '%s\n' \
        'Types: deb' \
-       'URIs: https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/' \
+       'URIs: https://snapshot.ubuntu.com/ubuntu/20261218T000000Z/' \
        'Suites: resolute resolute-updates resolute-security' \
        'Components: main universe' \
        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
