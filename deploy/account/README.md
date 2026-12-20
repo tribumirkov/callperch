@@ -64,13 +64,13 @@ with the same checksum. The signed snapshot index selects each package and
 provides its checksum. Canonical aims to retain snapshots for at least two
 years. [Canonical's snapshot service](https://snapshot.ubuntu.com/)
 
-The build fetches `google-chrome-stable=159.0.8154.58-1` for amd64 through
-Google's APT index using the checked-in public repository key and pinned
-fingerprint. It checks the downloaded package against a pinned
-SHA-256. The image records the exact package URL, version, architecture, hash,
+The build fetches `google-chrome-stable=159.0.8154.112-1` through
+[Google's amd64 APT index](https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages)
+using the checked-in public repository key and pinned fingerprint.
+It verifies the downloaded package against the SHA-256 pinned in the Dockerfile.
+The image records the exact package URL, version, architecture, hash,
 and signing-key fingerprint in `/usr/local/share/callperch/chrome-package.txt`.
 [Google's signing-key documentation](https://www.google.com/linuxrepositories/)
-· [Published amd64 package hash](https://github.com/NixOS/nixpkgs/commit/5a86767a4f644b41c95a121b852c03b05f595319)
 
 The script builds the service and browser from the same checkout and prints
 their local Docker image IDs. Inspect `org.opencontainers.image.revision`
