@@ -7,7 +7,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources \
     && printf '%s\n' \
        'Types: deb' \
-       'URIs: https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/' \
+       'URIs: https://snapshot.ubuntu.com/ubuntu/20261218T000000Z/' \
        'Suites: resolute resolute-updates resolute-security' \
        'Components: main universe' \
        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
@@ -21,8 +21,8 @@ COPY --from=account-files --chmod=0444 google-linux-signing-key.asc /usr/share/k
 RUN --mount=type=bind,from=bootstrap-ca,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.crt \
     --mount=type=bind,from=chrome-archive,source=.,target=/mnt/chrome-archive \
     set -eu; \
-    chrome_version=159.0.8154.58-1; \
-    chrome_sha256=5ab9d93f3a84a2b1d9b5f40ef0561a5f67a242c073988054654f97ba2fa98e9a; \
+    chrome_version=159.0.8154.112-1; \
+    chrome_sha256=41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84; \
     google_fingerprint=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796; \
     google_repo=https://dl.google.com/linux/chrome/deb; \
     chrome_deb="google-chrome-stable_${chrome_version}_amd64.deb"; \
